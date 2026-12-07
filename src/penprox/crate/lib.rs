@@ -1,10 +1,11 @@
 pub mod sdk;
-pub mod tcp;
-pub mod udp;
 pub mod socks5;
 pub mod dns;
 pub mod python;
 pub mod tls;
+pub mod socket;
+pub mod util;
+pub mod tun;
 
 #[pyo3::pymodule]
 mod penprox {
@@ -25,9 +26,7 @@ mod penprox {
         GraphNode
     };
     #[pymodule_export]
-    use super::tcp::{tcp_node};
-    #[pymodule_export]
-    use super::udp::{udp_node};
+    use super::socket::{socket_node};
     #[pymodule_export]
     use super::socks5::{socks5_node};
     #[pymodule_export]

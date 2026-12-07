@@ -2,7 +2,7 @@ use crate::sdk::*;
 use std::{pin::Pin, sync::OnceLock};
 use async_trait::async_trait;
 use futures::future::select_all;
-use pyo3::{FromPyObject, exceptions::{PyRuntimeError, PyValueError}, prelude::*, pyclass, pymethods};
+use pyo3::{FromPyObject, exceptions::{PyRuntimeError, PyValueError}, prelude::*, pyclass, pymethods, types::PyList};
 use pyo3_async_runtimes::TaskLocals;
 use tokio::{sync::{mpsc::{Receiver, channel}, oneshot}};
 
@@ -129,8 +129,9 @@ enum PythonCallbackReturnCode {
 #[pyclass]
 #[derive(Debug)]
 pub struct PythonNode {
-    pub upstreams: NodeUpstreamInterface,
-    pub downstreams: NodeDownstreamInterface,
+    // Cached for callback use
+    pub upstreams: Py<PyList>,
+    pub downstreams: Py<PyList>,
     pub signal_receiver: Receiver<Signal>,
     pub callback: Py<PyAny>,
     pub locals: Option<TaskLocals>
@@ -167,12 +168,25 @@ impl PythonNode {
         u.resize_with(upstreams, NodeUpstreamEndToken::new);
         d.resize_with(downstreams, NodeDownstreamEndToken::new);
         let (signal_sender, signal_receiver) = channel(SIGNAL_BUFFER_SIZE);
+        let py = callback.py();
+        let upstream_list = PyList::new(py, u.clone())
+            .map_err(|error| {
+                tracing::error!("Cannot create upstream list: {error}");
+                "Cannot create upstream list"
+            })?
+            .unbind();
+        let downstream_list = PyList::new(py, d.clone())
+            .map_err(|error| {
+                tracing::error!("Cannot create downstream list: {error}");
+                "Cannot create downstream list"
+            })?
+            .unbind();
         let u = NodeUpstreamInterface::new(u);
         let d = NodeDownstreamInterface::new(d);
         Ok(NodeToken::new(
             Box::new(Self {
-                upstreams: u.clone(),
-                downstreams: d.clone(),
+                upstreams: upstream_list,
+                downstreams: downstream_list,
                 signal_receiver,
                 callback: callback.unbind(),
                 locals
@@ -197,13 +211,24 @@ impl PythonNode {
 impl Node for PythonNode {
     #[tracing::instrument(name="PythonNode::run", skip_all)]
     async fn run(&mut self) -> Result<Option<Signal>, GraphError> {
-        let mut upstreams = Vec::with_capacity(self.upstreams.len());
-        for upstream in &mut self.upstreams.get_all() {
-            upstreams.push(upstream.receiver().map_err(GraphError::from)?
-            );
+        let (upstream_ends, downstream_ends) = Python::attach(|py| -> PyResult<(
+            Vec<NodeUpstreamEndToken>,
+            Vec<NodeDownstreamEndToken>
+        )> {
+            Ok((
+                self.upstreams.bind(py).extract()?,
+                self.downstreams.bind(py).extract()?
+            ))
+        }).map_err(|error| {
+            tracing::error!("Cannot read python node ends: {error}");
+            GraphError::NodeError
+        })?;
+        let mut upstreams = Vec::with_capacity(upstream_ends.len());
+        for upstream in &upstream_ends {
+            upstreams.push(upstream.receiver().map_err(GraphError::from)?);
         }
-        let mut downstreams = Vec::with_capacity(self.downstreams.len());
-        for downstream in &mut self.downstreams.get_all() {
+        let mut downstreams = Vec::with_capacity(downstream_ends.len());
+        for downstream in &downstream_ends {
             downstreams.push(downstream.receiver().map_err(GraphError::from)?);
         }
         loop {
@@ -258,7 +283,12 @@ impl Node for PythonNode {
             }
             // Need to call it syncly first anyway
             let object = Python::attach(|py| -> PyResult<Py<PyAny>> {
-                self.callback.call1(py, (channel_object, channel_index))
+                self.callback.call1(py, (
+                    channel_object,
+                    channel_index,
+                    self.upstreams.bind(py),
+                    self.downstreams.bind(py)
+                ))
             });
             let result: PyResult<PythonCallbackReturnCode> = match object {
                 Err(error) => Err(error),

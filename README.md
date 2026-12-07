@@ -16,7 +16,7 @@ from penprox import *
 
 graph = \
     # This is where packets come in
-    TCPNode((IPv4Address("10.68.0.16"), 1080)) >> \
+    SocketNode(("TCP", IPv4Address("10.68.0.16"), 1080)) >> \
     # This is the server. If you supply an server address argument
     # it becomes a client, similar to how the two TCPNode works here.
     SOCKS5Node() >> \
@@ -24,7 +24,7 @@ graph = \
     # refer to docs to see what crazy stuff it can do...
     DNSNode() >> \
     # This is the packet exit
-    TCPNode()
+    SocketNode()
 
 # Hand over current thread to run tokio
 # (Detaches GIL + block until graph return,
@@ -38,12 +38,12 @@ Alice thinks it's not safe. So Alice adds a TLS layer to her server:
 from penprox import *
 
 graph = \
-    TCPNode((IPv4Address("10.68.0.16"), 1080)) >> \
+    SocketNode(("TCP", IPv4Address("10.68.0.16"), 1080)) >> \
     # If you don't give the paths it's a TLS client
     TLSNode(("./cert.pem", "./key.pem")) >> \
     SOCKS5Node() >> \
     DNSNode() >> \
-    TCPNode()
+    SocketNode()
 
 graph.spawn()
 ```
@@ -54,12 +54,12 @@ Alice still feels a little insecure. What if the attacker breaks TLS? Alice deci
 from penprox import *
 
 graph = \
-    TCPNode((IPv4Address("10.68.0.16"), 1080)) >> \
+    SocketNode(("TCP", IPv4Address("10.68.0.16"), 1080)) >> \
     TLSNode(("./cert.pem", "./key.pem")) >> \
     TLSNode(("./cert.pem", "./key.pem")) >> \
     SOCKS5Node() >> \
     DNSNode() >> \
-    TCPNode()
+    SocketNode()
 
 graph.spawn()
 ```
@@ -71,13 +71,19 @@ from ipaddress import IPv4Address
 
 from penprox import *
 
-ends: list[NodeUpstreamEnd | NodeDownstreamEnd] = []
-
 id = 0
 
 # This handler is simplified for readability, see more examples for full handling
-async def harvest(incoming: PythonNodeCallbackArg) -> PythonNodeCallbackReturn:
-    packet: Packet = incoming[0]
+#
+# It runs a asyncio runtime for you (Process global worker)
+# You don't pay for that if you just do sync function
+async def harvest(
+    obj: Signal | Packet,
+    index: int,
+    upstreams: list[NodeUpstreamEnd],
+    downstreams: list[NodeDownstreamEnd],
+) -> Signal | bool:
+    packet: Packet = obj
     if packet.payload == "SYN" or packet.payload == "FIN":
         return False # Return 0, continue listening
 
@@ -87,27 +93,20 @@ async def harvest(incoming: PythonNodeCallbackArg) -> PythonNodeCallbackReturn:
     # Let packet flow through, as if nothing happened...
     match packet.type:
         case "Downward":
-            await ends[1].put(packet)
+            await downstreams[0].put(packet)
         case "Upward":
-            await ends[0].put(packet)
+            await upstreams[0].put(packet)
 
     return False
 
-# It runs a asyncio runtime for you (Process global worker)
-# You don't pay for that if you just do sync function
-python_node = PythonNode(harvest, 1, 1)
-
-# Populate the ends handle
-ends.append(python_node.upstreams[0])
-ends.append(python_node.downstreams[0])
-
 graph = \
-    TCPNode((IPv4Address("10.68.0.16"), 1080)) >> \
+    SocketNode(("TCP", IPv4Address("10.68.0.16"), 1080)) >> \
     TLSNode(("./cert.pem", "./key.pem")) >> \
     TLSNode(("./cert.pem", "./key.pem")) >> \
     SOCKS5Node() >> \
     DNSNode() >> \
-    TCPNode()
+    PythonNode(harvest, 1, 1) >> \ 
+    SocketNode()
 
 graph.spawn()
 ```

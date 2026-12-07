@@ -6,15 +6,15 @@ from penprox import *
 
 set_logger(stderr, LogLevel.DEBUG)
 
-hop1 = TCPNode((IPv4Address("127.0.0.1"), 1080)) >> \
+hop1 = SocketNode(("TCP", IPv4Address("127.0.0.1"), 1080)) >> \
 SOCKS5Node() >> \
 SOCKS5Node((IPv4Address("127.0.0.1"), 1081)) >> \
-TCPNode()
+SocketNode()
 
-hop2 = TCPNode((IPv4Address("127.0.0.1"), 1081)) >> \
+hop2 = SocketNode(("TCP", IPv4Address("127.0.0.1"), 1081)) >> \
 SOCKS5Node() >> \
 DNSNode() >> \
-TCPNode()
+SocketNode()
 
 thread1 = Thread(target=hop1.spawn)
 thread2 = Thread(target=hop2.spawn)

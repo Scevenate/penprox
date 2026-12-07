@@ -54,7 +54,7 @@ class Connection:
 
 type PacketType = Literal["Detached", "Upward", "Downward"]
 
-type PacketPayload = Literal["SYN", "FIN"] | bytes
+type Payload = Literal["SYN", "FIN"] | bytes
 
 class Packet:
     """
@@ -68,7 +68,11 @@ class Packet:
     """
     type: PacketType
     connection: Connection
-    payload: PacketPayload
+    payload: Payload
+    def __init__(self, connection: Connection, payload: Payload):
+        """
+        Create a new detached packet.
+        """
     def is_attached_data(self) -> bool:
         """
         Shortcut for peeking if packet carries a buffer count
@@ -81,7 +85,7 @@ class Packet:
         When one thread is awaiting this action, accessing the packet from another
         thread will raise.
         """
-    async def set_payload(self, payload: PacketPayload):
+    async def set_payload(self, payload: Payload):
         """
         Async version of the payload setter, additionally handles the case when
         putting data into an attached flag packet.
@@ -224,40 +228,31 @@ def GraphNode() -> Node:
     of this node is a flattened list of ends of its nodes (thus mutable).
     """
 
-def TCPNode(address: tuple[IPv4Address | IPv6Address, int] | None = None) -> Node:
-    """
-    Node for TCP, may listen a port. Doesn't support DNS.
-    
-    When provided `(ip, port)`, the node is in upstream mode:
-    - The node listens to the port.
-    - It has one downstream, no upstream.
-    - It does not support downstream SYNs.
-     
-    When provided `None`, the node is in downstream mode:
-    - It has one upstream, no downstream.
-    """
-
-def UDPNode(address: 
-        tuple[IPv4Address | IPv6Address, int] | Literal["V4", "V6", "V4V6", "V6V4"] = "V4V6"
+def SocketNode(
+        mode: 
+            Literal["V4", "V6", "V4V6", "V6V4"] | 
+            tuple[
+                Literal["TCP", "UDP"],
+                IPv4Address | IPv6Address,
+                int
+            ] = "V4V6"
     ) -> Node:
     """
-    Node for UDP, may bind a port. Doesn't support DNS.
-    
-    When provided `(ip, port)`, the node is in upstream mode:
-    - The node listens to the port.
-    - It has one downstream, no upstream.
-    - It does not support downstream SYNs.
-    
-    When provided `V4V6 | V6V4 | V4 | V6`, the node is in downstream mode:
-    - It binds ephemeral v4 | v6 | v4&v6 port(s). (`V4V6` and `V6V4` are treated the same here).
-    - It has one upstream, no downstream.
+    Node that binds system sockets.
+
+    When supplied with mode "v4", "v6", "V4V6" / "V6V4" (identical),
+    the node serves outgoing upstream TCP & UDP connections,
+    has one upstream edge and serves as an exit.
+    This mode argument decides UDP porting binding behaviour, usually unused.
+
+    When supplied with mode (transport, ip, port) tuple, the node binds the port
+    and listens for incoming TCP / UDP connections. It has one downstream.
     """
 
-type PythonNodeCallbackArg = tuple[Signal, Literal[0]] | tuple[Packet, int]
-
-type PythonNodeCallbackReturn = bool | Signal
-
-type PythonNodeCallback = Callable[[PythonNodeCallbackArg], PythonNodeCallbackReturn | Awaitable[PythonNodeCallbackReturn]]
+type PythonNodeCallback = Callable[
+    [Signal | Packet, int, list[NodeUpstreamEnd], list[NodeDownstreamEnd]],
+    bool | Signal | Awaitable[bool | Signal]
+]
 
 def PythonNode(
         callback: PythonNodeCallback,
@@ -265,17 +260,25 @@ def PythonNode(
         downstreams: int
     ) -> Node:
     """
-    A python node. This node can be used to simply attach a python service to
-    a graph, or listen to edge incoming packets. Both sync and asyncio functions
-    are supported.
+    Node containing a python callback. The callback will be invoked when a signal
+    or packet arrives. Both sync and asyncio functions are supported.
 
-    The callback is invoked when a signal or packet arrives.
-    - If it returns a signal, the node quits and propagates the signal.
+    `PythonNodeCallback` function argument types:
+    - `object`: The arrived packet | signal.
+    - `index`: The upstream / downstream index of the arrived packet.
+    - `upstreams`: A list of this node's upstream ends.
+    - `downstreams`: A list of this node's downstream ends.
+
+    The ends are provided as a context shortcut to put packets in them.
+
+    `PythonNodeCallback` function return types:
+    - If it returns a signal, the node quits and returns the signal.
     - If it returns `True`, the node returns silently.
-    - If it returns `False`, the node continues listening. (This is analogous to return 0.)
+    - If it returns `False`, the node continues listening.
 
-    The node must be properly connected as usual, and `SIGTERM` 
-    quits directly than invoking the callback.
+    This `True` / `False` behaviour is analogous to `return 1` and `return 0`.
+
+    This node cannot catch `SIGTERM`.
     """
 
 def DNSNode(

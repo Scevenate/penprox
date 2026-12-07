@@ -854,6 +854,10 @@ pub struct PyPacketToken(Arc<MutexStd<PyPacket>>);
 
 #[pymethods]
 impl PyPacketToken {
+    #[new]
+    fn new(connection: ConnectionToken, payload: PyPayload) -> Self {
+        Self(Arc::new(MutexStd::new(PyPacket::Detached(payload.into_detached(connection)))))
+    }
     fn is_attached_data(&self) -> PyResult<bool> {
         let guard = self.0.lock().expect("Packet is poisoned");
         match &*guard {

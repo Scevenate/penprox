@@ -19,22 +19,24 @@ def ConnectionFiles(connection: Connection) -> tuple[BinaryIO, BinaryIO]:
     )
 connections: dict[Connection, tuple[BinaryIO, BinaryIO]] = {}
 
-ends: list[NodeUpstreamEnd | NodeDownstreamEnd] = []
-
-async def harvest(incoming: PythonNodeCallbackArg) -> PythonNodeCallbackReturn:
-    if isinstance(incoming[0], str):
+async def harvest(
+    packet: Signal | Packet,
+    index: int,
+    upstreams: list[NodeUpstreamEnd],
+    downstreams: list[NodeDownstreamEnd],
+) -> Signal | bool:
+    if isinstance(packet, str):
         return True
 
-    packet = incoming[0]
-    index = int(packet.type == "Downward")
+    direction = int(packet.type == "Downward")
 
     if isinstance(packet.payload, bytes):
         files = connections.get(packet.connection)
         if files is None:
             files = ConnectionFiles(packet.connection)
             connections[packet.connection] = files
-        files[index].write(packet.payload)
-        files[index].flush()
+        files[direction].write(packet.payload)
+        files[direction].flush()
 
     if packet.payload == "FIN":
         files = connections.pop(packet.connection, None)
@@ -42,20 +44,15 @@ async def harvest(incoming: PythonNodeCallbackArg) -> PythonNodeCallbackReturn:
             for file in files:
                 file.close()
 
-    await ends[1].put(packet)
+    await downstreams[0].put(packet)
     return False
 
-python_node = PythonNode(harvest, 1, 1)
-
-ends.append(python_node.upstreams[0])
-ends.append(python_node.downstreams[0])
-
 graph = \
-    TCPNode((IPv4Address("10.68.0.16"), 1080)) >> \
+    SocketNode(("TCP", IPv4Address("10.68.0.16"), 1080)) >> \
     TLSNode(("./cert.pem", "./key.pem")) >> \
     TLSNode(("./cert.pem", "./key.pem")) >> \
     SOCKS5Node() >> \
-    DNSNode() >> \
-    TCPNode()
+    PythonNode(harvest, 1, 1) >> \
+    SocketNode()
 
 graph.spawn()
