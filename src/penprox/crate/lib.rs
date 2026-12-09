@@ -35,4 +35,6 @@ mod penprox {
     use super::python::{PythonNode};
     #[pymodule_export]
     use super::tls::{tls_node};
+    #[pymodule_export]
+    use super::tun::{tun_node};
 }

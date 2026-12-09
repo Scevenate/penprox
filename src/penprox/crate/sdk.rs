@@ -1,12 +1,12 @@
 use std::{any::Any, collections::HashMap, hash::{Hash, Hasher}, io::IsTerminal, net::{IpAddr, ToSocketAddrs}, pin::Pin, ptr, sync::{Arc, Mutex as MutexStd, OnceLock}, task::{Context, Poll}};
 use async_trait::async_trait;
-use pyo3::{Borrowed, FromPyObject, IntoPyObject, PyErr, PyResult, exceptions::{PyBufferError, PyEOFError, PyFileNotFoundError, PyRuntimeError, PyValueError, PyIndexError}, prelude::*, pyclass, pymethods, types::{PyBytes, PyString}};
+use pyo3::{Borrowed, FromPyObject, IntoPyObject, PyErr, PyResult, exceptions::{PyBufferError, PyEOFError, PyFileNotFoundError, PyIndexError, PyRuntimeError, PyValueError}, prelude::*, pyclass, pymethods, types::{PyBytes, PyList, PyString}};
 use tokio::{sync::{Mutex as MutexTokio, OwnedMutexGuard, Semaphore, mpsc::{Receiver, Sender, channel, error::{SendError, TrySendError}}}, task::{AbortHandle, JoinHandle, JoinSet}};
 use tracing_subscriber::fmt::writer::BoxMakeWriter;
 
 pub const PACKET_BUFFER_SIZE: usize = 64;
 pub const SIGNAL_BUFFER_SIZE: usize = 8;
-pub const PACKET_DATA_SIZE: usize = 2048;
+pub const PACKET_DATA_SIZE: usize = 4096;
 /// Maximum amount of data packets one connection side can safely buffer.
 pub const CONNECTION_BUFFER_SIZE: usize = 32;
 
@@ -216,6 +216,7 @@ impl ConnectionToken {
             }))
         }
     }
+    /// Remote IP family and address.
     #[getter]
     pub fn host(&self) -> Host {
         match self.0.ip.get() {
@@ -223,10 +224,13 @@ impl ConnectionToken {
             None => Host::Domain(self.0.domain.clone().expect("Connection has no host"))
         }
     }
+    /// This transport specifies remote address with host and port. It is not a 
+    /// typing rule, and it is recommended NOT to check this field.
     #[getter]
     pub fn transport(&self) -> Transport {
         self.0.transport
     }
+    /// Port number of the transport protocol.
     #[getter]
     pub fn port(&self) -> u16 {
         self.0.port
@@ -858,6 +862,14 @@ impl PyPacketToken {
     fn new(connection: ConnectionToken, payload: PyPayload) -> Self {
         Self(Arc::new(MutexStd::new(PyPacket::Detached(payload.into_detached(connection)))))
     }
+    #[staticmethod]
+    fn create_chunks<'py>(py: Python<'py>, connection: &ConnectionToken, payload: Bound<'py, PyBytes>) -> PyResult<Bound<'py, PyList>> {
+        let mut result = vec![];
+        for chunk in payload.as_bytes().chunks(PACKET_DATA_SIZE) {
+            result.push(Self::new(connection.clone(), PyPayload::Data(Box::from(chunk))));
+        };
+        PyList::new(py, result.into_iter())
+    }
     fn is_attached_data(&self) -> PyResult<bool> {
         let guard = self.0.lock().expect("Packet is poisoned");
         match &*guard {
@@ -1338,6 +1350,14 @@ impl NodeUpstreamEndToken {
         let guard = self.0.lock().expect("End is poisoned");
         guard.is_some()
     }
+    fn get_nowait(&self) -> PyResult<Option<PyPacketToken>> {
+        let mut receiver = self.receiver().map_err(PyErr::from)?;
+        Ok(receiver.try_recv().ok().map(|downward| downward.into()))
+    }
+    async fn get(&self) -> PyResult<Option<PyPacketToken>> {
+        let mut receiver = self.receiver().map_err(PyErr::from)?;
+        Ok(receiver.recv().await.map(|downward| downward.into()))
+    }
     fn put_nowait(&self, packet: PyPacketToken) -> PyResult<()> {
         let mut guard = packet.0.lock().expect("Packet is poisoned");
         let sender = self.sender().map_err(PyErr::from)?;
@@ -1439,6 +1459,14 @@ impl NodeDownstreamEndToken {
     pub fn connected(&self) -> bool {
         let guard = self.0.lock().expect("End is poisoned");
         guard.is_some()
+    }
+    fn get_nowait(&self) -> PyResult<Option<PyPacketToken>> {
+        let mut receiver = self.receiver().map_err(PyErr::from)?;
+        Ok(receiver.try_recv().ok().map(|upward| upward.into()))
+    }
+    async fn get(&self) -> PyResult<Option<PyPacketToken>> {
+        let mut receiver = self.receiver().map_err(PyErr::from)?;
+        Ok(receiver.recv().await.map(|upward| upward.into()))
     }
     fn put_nowait(&self, packet: PyPacketToken) -> PyResult<()> {
         let mut guard = packet.0.lock().expect("Packet is poisoned");

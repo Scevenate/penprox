@@ -72,6 +72,14 @@ class Packet:
     def __init__(self, connection: Connection, payload: Payload):
         """
         Create a new detached packet.
+
+        Payload, if is `bytes` data, must fit size `PACKET_DATA_SIZE`
+        """
+    @staticmethod
+    def create_chunks(connection: Connection, payload: bytes) -> list[Packet]:
+        """
+        Create detached data packets from large `bytes`.
+        Chunks bytes into a list of packets.
         """
     def is_attached_data(self) -> bool:
         """
@@ -105,6 +113,16 @@ class NodeUpstreamEnd:
         """
         `True` iff the end is connected.
         """
+    def get_nowait(self) -> Packet | None:
+        """
+        Get a packet from edge downstream.
+
+        `None` if no packet arrived.
+        """
+    async def get(self) -> Packet:
+        """
+        Get a packet from edge downstream.
+        """
     def put_nowait(self, packet: Packet) -> None:
         """
         Put a packet into the edge the node end is connected to,
@@ -132,6 +150,16 @@ class NodeDownstreamEnd:
     def connected(self) -> bool:
         """
         `True` iff the end is connected.
+        """
+    def get_nowait(self) -> Packet | None:
+        """
+        Get a packet from edge upstream.
+
+        `None` if no packet arrived.
+        """
+    async def get(self) -> Packet:
+        """
+        Get a packet from edge upstream.
         """
     def put_nowait(self, packet: Packet) -> None:
         """
@@ -247,6 +275,21 @@ def SocketNode(
 
     When supplied with mode (transport, ip, port) tuple, the node binds the port
     and listens for incoming TCP / UDP connections. It has one downstream.
+    """
+
+def TUNNode(
+        ipv4: tuple[IPv4Address, int] | None = None,
+        ipv6: tuple[IPv6Address, int] | None = None,
+        name: str | None = None,
+        mtu: int = PACKET_DATA_SIZE
+    ) -> Node:
+    """
+    **Creating a virtual TUN device requires elevated privileges.**
+
+    Node that creates a TUN device, listens to it, and dispatches packets with
+    a private network stack. Has one downstream.
+    
+    `ipv4`, `ipv6` are CIDR. TUN device accepts a `name` and `MTU`.
     """
 
 type PythonNodeCallback = Callable[
