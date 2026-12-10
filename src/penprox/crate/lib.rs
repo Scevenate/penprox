@@ -6,6 +6,7 @@ pub mod tls;
 pub mod socket;
 pub mod util;
 pub mod tun;
+pub mod router;
 
 #[pyo3::pymodule]
 mod penprox {
@@ -37,4 +38,6 @@ mod penprox {
     use super::tls::{tls_node};
     #[pymodule_export]
     use super::tun::{tun_node};
+    #[pymodule_export]
+    use super::router::{router_node, RoutingTableToken};
 }

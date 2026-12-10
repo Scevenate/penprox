@@ -4,7 +4,7 @@ A major version bump indicates a destructive API change than a development miles
 
 Added change log.
 
-Merged `TCPNode` & `UDPNode` into `SocketNode`.
+Merged `TCPNode` & `UDPNode` into `SocketNode`. Added `TUNNode` and `RouterNode`.
 
 Enlarged software MTU.
 

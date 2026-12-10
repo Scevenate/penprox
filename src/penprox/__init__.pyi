@@ -30,6 +30,8 @@ def set_logger(
 class Connection:
     """
     A conceptual, immutable connection.
+
+    If the connection has a domain host, the host might be resolved into an ip.
     """
     host: str | IPv4Address | IPv6Address
     transport: Literal["TCP", "UDP"]
@@ -39,12 +41,7 @@ class Connection:
         host: str | IPv4Address | IPv6Address,
         transport: Literal["TCP", "UDP"],
         port: int
-    ):
-        """
-        Initialize a new connection.
-
-        Once initialized, the connection is immutable other than DNS resolution.
-        """
+    ): ...
     def resolve(self, ip: IPv4Address | IPv6Address):
         """
         Idempotently resolve the connection host into an IP.
@@ -60,7 +57,8 @@ class Packet:
     """
     Packet, bound to a connection, carrying a flag or data.
 
-    Paylad is at most `PACKET_DATA_SIZE` bytes.
+    Packets are always created `detached`. 
+    Each packet may only hold a data payload up to `PACKET_DATA_SIZE` bytes.
 
     Type is virtually a trivial marker, except that:
     1. An attached packet has an immutable connection.
@@ -69,12 +67,7 @@ class Packet:
     type: PacketType
     connection: Connection
     payload: Payload
-    def __init__(self, connection: Connection, payload: Payload):
-        """
-        Create a new detached packet.
-
-        Payload, if is `bytes` data, must fit size `PACKET_DATA_SIZE`
-        """
+    def __init__(self, connection: Connection, payload: Payload): ...
     @staticmethod
     def create_chunks(connection: Connection, payload: bytes) -> list[Packet]:
         """
@@ -379,4 +372,46 @@ def SOCKS5Node(server: tuple[str | IPv4Address | IPv6Address, int] | None = None
 
     The host of an inbound SOCKS5 request is faithfully translated into the
     session host without bothering DNS.
+    """
+
+type Route = tuple[IPv4Address | IPv6Address, int, int]
+
+class RoutingTable:
+    """
+    A LPM routing table.
+
+    Each route is a `(address, prefix, index)` tuple, from CIDR to `uint`.
+    """
+    def __init__(self, routes: frozenset[Route]): ...
+    def insert(self, route: Route) -> None:
+        """
+        Insert a route.
+        """
+    def remove(self, route: Route) -> None:
+        """
+        Remove every route sharing the network of `route`.
+        """
+    def route(self, ip: IPv4Address | IPv6Address) -> int | None:
+        """
+        Routes ip to a downstream index. Returns `None` if none matches.
+        """
+
+def RouterNode(
+        downstreams: int,
+        routes: frozenset[Route] | RoutingTable
+    ) -> Node:
+    """
+    Node that routes upstream connections to downstreams.
+
+    Upstream connections are routed to downstreams by the LPM routing table.
+
+    If you supply a `frozenset`, the node will build an internal routing table.
+    Because this table is not accessible outside, its behaviour is static and
+    more efficient.
+
+    If you supply a `RoutingTable`, you may keep the reference and change routes
+    at runtime. Changing routing policy will only affect connections arrived after
+    the change.
+
+    Each route is a `(address, prefix, index)` tuple, from CIDR to downstream index.
     """
