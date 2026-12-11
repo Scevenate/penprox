@@ -1,10 +1,10 @@
 [project]
 name = "penprox"
-version = "0.2.0"
+version = "1.0.0"
 authors = [
     { name = "Scevenate", email = "scevenate@gmail.com" }
 ]
-description = "Python proxy toolbox"
+description = "Declarative & dynamic python networking library"
 readme = "README.md"
 requires-python = ">=3.12"
 license = "Unlicense"
@@ -13,7 +13,9 @@ classifiers = [
     "Programming Language :: Rust",
     "Topic :: Internet"
 ]
-dependencies = []
+dependencies = [
+    "cryptography>=42.0.0",
+]
 
 [build-system]
 requires = [

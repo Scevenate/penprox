@@ -1,8 +1,11 @@
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterable
 from enum import Enum, auto
 from ipaddress import IPv4Address, IPv6Address
 from os import PathLike
 from typing import Literal, TextIO
+
+from cryptography import x509
+from cryptography.hazmat.primitives.asymmetric import ec, ed25519, rsa
 
 PACKET_DATA_SIZE: int
 
@@ -286,7 +289,7 @@ def TUNNode(
     """
 
 type PythonNodeCallback = Callable[
-    [Signal | Packet, int, list[NodeUpstreamEnd], list[NodeDownstreamEnd]],
+    [Signal | Packet, int, tuple[NodeUpstreamEnd, ...], tuple[NodeDownstreamEnd, ...]],
     bool | Signal | Awaitable[bool | Signal]
 ]
 
@@ -344,18 +347,21 @@ def DNSNode(
     User may specify the size and TTL of the node-local DNS cache.
     """
 
+type PrivateKey = (
+    rsa.RSAPrivateKey
+    | ec.EllipticCurvePrivateKey
+    | ed25519.Ed25519PrivateKey
+)
+
 def TLSNode(
-        cert_and_key: tuple[str | PathLike[str], str | PathLike[str]] | None = None
+        identity: tuple[x509.Certificate | Iterable[x509.Certificate], PrivateKey] | Iterable[x509.Certificate] | None = None
     ) -> Node:
     """
     TLS node, could act as client middleware or server middleware.
 
-    When `cert_and_key` is provided, the node unwraps server connections.
-    Certificate may contain the whole chain; PKCS#1, PKCS#8 and SEC1 keys
-    are supported.
-
-    When not provided, the node wraps client connections. `DNSNode` should be
-    put after this node as it resolves the domain.
+    When `certs_and_key` is provided, the node unwraps server connections.
+    Otherwise the node wraps client connections. (Note: When using TLS client,
+    due to how TLS work, DNS resolution should be put after this node.)
     """
 
 def SOCKS5Node(server: tuple[str | IPv4Address | IPv6Address, int] | None = None) -> Node:

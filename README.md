@@ -35,12 +35,19 @@ graph.spawn()
 Alice thinks it's not safe. So Alice adds a TLS layer to her server:
 
 ```python
+from pathlib import Path
+
+from cryptography import x509
+from cryptography.hazmat.primitives.serialization import load_pem_private_key
 from penprox import *
+
+certificate = x509.load_pem_x509_certificate(Path("./cert.pem").read_bytes())
+private_key = load_pem_private_key(Path("./key.pem").read_bytes(), password=None)
 
 graph = \
     SocketNode(("TCP", IPv4Address("10.68.0.16"), 1080)) >> \
-    # If you don't give the paths it's a TLS client
-    TLSNode(("./cert.pem", "./key.pem")) >> \
+    # If you don't give the key material it's a TLS client
+    TLSNode((certificate, private_key)) >> \
     SOCKS5Node() >> \
     DNSNode() >> \
     SocketNode()
@@ -55,8 +62,8 @@ from penprox import *
 
 graph = \
     SocketNode(("TCP", IPv4Address("10.68.0.16"), 1080)) >> \
-    TLSNode(("./cert.pem", "./key.pem")) >> \
-    TLSNode(("./cert.pem", "./key.pem")) >> \
+    TLSNode((certificate, private_key)) >> \
+    TLSNode((certificate, private_key)) >> \
     SOCKS5Node() >> \
     DNSNode() >> \
     SocketNode()
@@ -101,8 +108,8 @@ async def harvest(
 
 graph = \
     SocketNode(("TCP", IPv4Address("10.68.0.16"), 1080)) >> \
-    TLSNode(("./cert.pem", "./key.pem")) >> \
-    TLSNode(("./cert.pem", "./key.pem")) >> \
+    TLSNode((certificate, private_key)) >> \
+    TLSNode((certificate, private_key)) >> \
     SOCKS5Node() >> \
     DNSNode() >> \
     PythonNode(harvest, 1, 1) >> \ 

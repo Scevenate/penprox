@@ -2,7 +2,7 @@ use crate::sdk::*;
 use std::{pin::Pin, sync::OnceLock};
 use async_trait::async_trait;
 use futures::future::select_all;
-use pyo3::{FromPyObject, exceptions::{PyRuntimeError, PyValueError}, prelude::*, pyclass, pymethods, types::PyList};
+use pyo3::{FromPyObject, exceptions::{PyRuntimeError, PyValueError}, prelude::*, pyclass, pymethods, types::PyTuple};
 use pyo3_async_runtimes::TaskLocals;
 use tokio::{sync::{mpsc::{Receiver, channel}, oneshot}};
 
@@ -130,8 +130,8 @@ enum PythonCallbackReturnCode {
 #[derive(Debug)]
 pub struct PythonNode {
     // Cached for callback use
-    pub upstreams: Py<PyList>,
-    pub downstreams: Py<PyList>,
+    pub upstreams: Py<PyTuple>,
+    pub downstreams: Py<PyTuple>,
     pub signal_receiver: Receiver<Signal>,
     pub callback: Py<PyAny>,
     pub locals: Option<TaskLocals>
@@ -169,13 +169,13 @@ impl PythonNode {
         d.resize_with(downstreams, NodeDownstreamEndToken::new);
         let (signal_sender, signal_receiver) = channel(SIGNAL_BUFFER_SIZE);
         let py = callback.py();
-        let upstream_list = PyList::new(py, u.clone())
+        let upstream_list = PyTuple::new(py, u.clone())
             .map_err(|error| {
                 tracing::error!("Cannot create upstream list: {error}");
                 "Cannot create upstream list"
             })?
             .unbind();
-        let downstream_list = PyList::new(py, d.clone())
+        let downstream_list = PyTuple::new(py, d.clone())
             .map_err(|error| {
                 tracing::error!("Cannot create downstream list: {error}");
                 "Cannot create downstream list"

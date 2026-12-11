@@ -1,8 +1,11 @@
 import sys
 from ipaddress import IPv4Address
 from os import makedirs
+from pathlib import Path
 from typing import BinaryIO
 
+from cryptography import x509
+from cryptography.hazmat.primitives.serialization import load_pem_private_key
 from penprox import *
 
 set_logger(sys.stderr, LogLevel.DEBUG)
@@ -47,10 +50,13 @@ async def harvest(
     await downstreams[0].put(packet)
     return False
 
+certificate = x509.load_pem_x509_certificate(Path("./cert.pem").read_bytes())
+private_key = load_pem_private_key(Path("./key.pem").read_bytes(), password=None)
+
 graph = \
     SocketNode(("TCP", IPv4Address("10.68.0.16"), 1080)) >> \
-    TLSNode(("./cert.pem", "./key.pem")) >> \
-    TLSNode(("./cert.pem", "./key.pem")) >> \
+    TLSNode((certificate, private_key)) >> \
+    TLSNode((certificate, private_key)) >> \
     SOCKS5Node() >> \
     PythonNode(harvest, 1, 1) >> \
     SocketNode()

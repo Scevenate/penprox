@@ -1,9 +1,89 @@
 use crate::sdk::*;
-use std::{collections::HashMap, io::{ErrorKind, Read, Write}, path::PathBuf, sync::Arc};
+use std::{collections::HashMap, io::{ErrorKind, Read, Write}, sync::Arc};
 use async_trait::async_trait;
-use pyo3::{exceptions::{PyFileNotFoundError, PyValueError}, prelude::*};
-use rustls::{ClientConfig, ClientConnection, Connection as TLSConnection, RootCertStore, ServerConfig, ServerConnection, pki_types::{CertificateDer, PrivateKeyDer, ServerName}};
+use pyo3::{Borrowed, FromPyObject, PyErr, exceptions::PyValueError, prelude::*, types::PyAny};
+use rustls::{ClientConfig, ClientConnection, Connection as TLSConnection, RootCertStore, ServerConfig, ServerConnection, pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName}};
 use tokio::{sync::{OwnedMutexGuard, mpsc::{Receiver, Sender, channel}}, task::JoinSet};
+
+/// A universally compatible list of public key encryption schemes
+pub const CRYPTOGRAPHY_PRIVATE_KEY_CLASSES: [(&str, &str); 3] = [
+    ("rsa", "RSAPrivateKey"),
+    ("ec", "EllipticCurvePrivateKey"),
+    ("ed25519", "Ed25519PrivateKey")
+];
+
+/// Try read a single `cryptography.x509.Certificate` as DER.
+fn extract_certificate(object: &Bound<'_, PyAny>) -> PyResult<CertificateDer<'static>> {
+    let py = object.py();
+    let certificate = py.import("cryptography.x509")?.getattr("Certificate")?;
+    if !object.is_instance(&certificate)? {
+        return Err(PyValueError::new_err("Expected a cryptography.x509.Certificate"));
+    }
+    let der_encoding = py.import("cryptography.hazmat.primitives.serialization")?.getattr("DER")?;
+    let der = object.call_method1("public_bytes", (der_encoding,))?.extract::<Vec<u8>>()?;
+    Ok(CertificateDer::from(der))
+}
+
+/// Try read a `cryptography` private key as PKCS#8 DER.
+fn extract_key(object: &Bound<'_, PyAny>) -> PyResult<PrivateKeyDer<'static>> {
+    let py = object.py();
+    let mut is_private_key = false;
+    for (module, name) in CRYPTOGRAPHY_PRIVATE_KEY_CLASSES {
+        let module = format!("cryptography.hazmat.primitives.asymmetric.{module}");
+        if object.is_instance(&py.import(&module)?.getattr(name)?)? {
+            is_private_key = true;
+            break;
+        }
+    }
+    if !is_private_key {
+        return Err(PyValueError::new_err(
+            "Expected a cryptography private key (RSA, ECDSA or Ed25519)"
+        ));
+    }
+    let serialization = py.import("cryptography.hazmat.primitives.serialization")?;
+    let encoding = serialization.getattr("Encoding")?.getattr("DER")?;
+    let format = serialization.getattr("PrivateFormat")?.getattr("PKCS8")?;
+    let no_encryption = serialization.getattr("NoEncryption")?.call0()?;
+    let der = object
+        .call_method1("private_bytes", (encoding, format, no_encryption))?
+        .extract::<Vec<u8>>()?;
+    Ok(PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(der)))
+}
+
+/// An X.509 certificate chain
+#[derive(Clone, Debug)]
+pub struct X509(pub Vec<CertificateDer<'static>>);
+
+impl<'a, 'py> FromPyObject<'a, 'py> for X509 {
+    type Error = PyErr;
+    fn extract(object: Borrowed<'a, 'py, PyAny>) -> PyResult<Self> {
+        let py = object.py();
+        let certificate = py.import("cryptography.x509")?.getattr("Certificate")?;
+        if object.is_instance(&certificate)? {
+            return Ok(Self(vec![extract_certificate(&object)?]));
+        }
+        let chain = object
+            .try_iter()
+            .map_err(|_| PyValueError::new_err("Expected a cryptography.x509.Certificate or an iterable of them"))?
+            .map(|item| extract_certificate(&item?))
+            .collect::<PyResult<Vec<_>>>()?;
+        if chain.is_empty() {
+            return Err(PyValueError::new_err("Certificate chain is empty"));
+        }
+        Ok(Self(chain))
+    }
+}
+
+/// A DER private key of type `CRYPTOGRAPHY_PRIVATE_KEY_CLASSES`.
+#[derive(Debug)]
+pub struct PrivateKey(pub PrivateKeyDer<'static>);
+
+impl<'a, 'py> FromPyObject<'a, 'py> for PrivateKey {
+    type Error = PyErr;
+    fn extract(object: Borrowed<'a, 'py, PyAny>) -> PyResult<Self> {
+        Ok(Self(extract_key(&object)?))
+    }
+}
 
 /// `ClientConfig` or `ServerConfig`
 #[derive(Clone, Debug)]
@@ -56,14 +136,28 @@ pub struct TLSClientNode {
 
 impl TLSClientNode {
     #[allow(clippy::new_ret_no_self)]
-    pub fn new() -> NodeToken {
+    /// A custom list of root certs may be used to replace `webpki_roots`.
+    pub fn new(certs: Option<Vec<CertificateDer<'static>>>) -> Result<NodeToken, webpki::Error> {
+        let certs = match certs {
+            Some(certs) => {
+                let mut roots = Vec::with_capacity(certs.len());
+                // Do not use iterator (deep dark lifetime problems)
+                for cert in certs {
+                    roots.push(webpki::anchor_from_trusted_cert(&cert)?.to_owned());
+                }
+                RootCertStore { roots }
+            },
+            None => RootCertStore {
+                roots: webpki_roots::TLS_SERVER_ROOTS.to_vec()
+            }
+        };
         let config = ClientConfig::builder()
-            .with_root_certificates(RootCertStore { roots: webpki_roots::TLS_SERVER_ROOTS.to_vec() })
+            .with_root_certificates(certs)
             .with_no_client_auth();
         let (signal_sender, signal_receiver) = channel(SIGNAL_BUFFER_SIZE);
         let clear = NodeUpstreamEndToken::new();
         let cipher = NodeDownstreamEndToken::new();
-        NodeToken::new(
+        Ok(NodeToken::new(
             Box::new(Self {
                 clear: clear.clone(),
                 cipher: cipher.clone(),
@@ -73,33 +167,35 @@ impl TLSClientNode {
             signal_sender,
             NodeUpstreamInterface::new(vec![clear]),
             NodeDownstreamInterface::new(vec![cipher])
-        )
+        ))
     }
 }
 
-/// The server certificate chain and private key are loaded from PEM files.
-/// The certificate file may contain the whole chain; the key file may be
-/// PKCS#1, PKCS#8 or SEC1.
+#[derive(Debug, FromPyObject)]
+pub(crate) enum TLSNodeArg {
+    Server((X509, PrivateKey)),
+    Client(Option<Vec<X509>>)
+}
+
+/// The server certificate chain and private key are taken from `cryptography`
+/// objects.
+///
+/// The certificates may be a single `cryptography.x509.Certificate` or an
+/// iterable of them forming a chain (leaf first). The key must be a
+/// `cryptography` private key: RSA, ECDSA or Ed25519.
 #[pyfunction]
-#[pyo3(name = "TLSNode", signature = (cert_and_key=None))]
-pub(crate) fn tls_node(cert_and_key: Option<(PathBuf, PathBuf)>) -> PyResult<NodeToken> {
-    let Some((certificate, key)) = cert_and_key else {
-        return Ok(TLSClientNode::new());
-    };
-    let certificate_bytes = std::fs::read(&certificate).map_err(PyFileNotFoundError::new_err)?;
-    let mut certificate_reader = &certificate_bytes[..];
-    let certificate_chain = rustls_pemfile::certs(&mut certificate_reader)
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|error| PyValueError::new_err(format!("Cannot parse certificate: {error}")))?;
-    if certificate_chain.is_empty() {
-        return Err(PyValueError::new_err("No certificate found"));
+#[pyo3(name = "TLSNode", signature = (arg=TLSNodeArg::Client(None)))]
+pub(crate) fn tls_node(arg: TLSNodeArg) -> PyResult<NodeToken> {
+    match arg {
+        TLSNodeArg::Server((certificates, key)) => TLSServerNode::new(certificates.0, key.0).map_err(PyValueError::new_err),
+        TLSNodeArg::Client(None) => TLSClientNode::new(None).map_err(|_| PyValueError::new_err("Cannot build default certs")),
+        TLSNodeArg::Client(Some(certs)) => TLSClientNode::new(Some(certs.into_iter()
+            .map(|cert| cert.0.into_iter().next())
+            .collect::<Option<Vec<CertificateDer<'_>>>>()
+            .ok_or_else(|| PyValueError::new_err("Cannot build certificates"))?
+        )).map_err(|_| PyValueError::new_err("Cannot build certificates"))
     }
-    let key_bytes = std::fs::read(&key).map_err(PyFileNotFoundError::new_err)?;
-    let mut key_reader = &key_bytes[..];
-    let key_der = rustls_pemfile::private_key(&mut key_reader)
-        .map_err(|error| PyValueError::new_err(format!("Cannot parse private key: {error}")))?
-        .ok_or(PyValueError::new_err("No private key found"))?;
-    TLSServerNode::new(certificate_chain, key_der).map_err(PyValueError::new_err)
+    
 }
 
 #[async_trait]
