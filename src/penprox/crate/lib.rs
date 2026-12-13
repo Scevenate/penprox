@@ -7,6 +7,8 @@ pub mod socket;
 pub mod util;
 pub mod tun;
 pub mod router;
+pub mod websocket;
+pub mod ppp;
 
 #[pyo3::pymodule]
 mod penprox {
@@ -40,4 +42,6 @@ mod penprox {
     use super::tun::{tun_node};
     #[pymodule_export]
     use super::router::{router_node, RoutingTableToken};
+    #[pymodule_export]
+    use super::ppp::{ppp_node};
 }

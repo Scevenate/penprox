@@ -30,19 +30,23 @@ def set_logger(
     Can only be set once per process.
     """
 
+type Host = str | IPv4Address | IPv6Address
+
+type Transport = Literal["TCP", "UDP"]
+
 class Connection:
     """
     A conceptual, immutable connection.
 
     If the connection has a domain host, the host might be resolved into an ip.
     """
-    host: str | IPv4Address | IPv6Address
-    transport: Literal["TCP", "UDP"]
+    host: Host
+    transport: Transport
     port: int
     def __init__(
         self,
-        host: str | IPv4Address | IPv6Address,
-        transport: Literal["TCP", "UDP"],
+        host: Host,
+        transport: Transport,
         port: int
     ): ...
     def resolve(self, ip: IPv4Address | IPv6Address):
@@ -256,7 +260,7 @@ def SocketNode(
         mode: 
             Literal["V4", "V6", "V4V6", "V6V4"] | 
             tuple[
-                Literal["TCP", "UDP"],
+                Transport,
                 IPv4Address | IPv6Address,
                 int
             ] = "V4V6"
@@ -321,7 +325,7 @@ def PythonNode(
     """
 
 def DNSNode(
-        resolver: str | IPv4Address | IPv6Address = IPv4Address("1.1.1.1"),  # noqa: B008
+        resolver: Host = IPv4Address("1.1.1.1"),  # noqa: B008
         middleware: bool = True,
         size: int = 5000,
         ttl: float = 300,
@@ -354,17 +358,25 @@ type PrivateKey = (
 )
 
 def TLSNode(
-        identity: tuple[x509.Certificate | Iterable[x509.Certificate], PrivateKey] | Iterable[x509.Certificate] | None = None
+        is_server: bool = False,
+        identity: tuple[x509.Certificate | Iterable[x509.Certificate], PrivateKey] | None = None,
+        trusted: x509.Certificate | Iterable[x509.Certificate] | None = None
     ) -> Node:
     """
-    TLS node, could act as client middleware or server middleware.
+    TLS node, a client / server middleware. `is_server` or client.
 
-    When `certs_and_key` is provided, the node unwraps server connections.
-    Otherwise the node wraps client connections. (Note: When using TLS client,
-    due to how TLS work, DNS resolution should be put after this node.)
+    In a client:
+    - `identity` is an optional argument that gives the node capability to
+    establish mTLS connections.
+    - `trusted`, when given, replaces the built-in regular list of root certs.
+
+    In a server:
+    - `identity` is required.
+    - `trusted`, when given, allows and enforces mTLS connections against
+    the given list of root certs.
     """
 
-def SOCKS5Node(server: tuple[str | IPv4Address | IPv6Address, int] | None = None) -> Node:
+def SOCKS5Node(server: tuple[Host, int] | None = None) -> Node:
     """
     SOCKS5 node. Only supports `CONNECT`; Does not support authentication.
 
@@ -420,4 +432,16 @@ def RouterNode(
     the change.
 
     Each route is a `(address, prefix, index)` tuple, from CIDR to downstream index.
+    """
+
+def PPPNode(server: tuple[Host, int] | None = None) -> Node:
+    """
+    Penprox Packing Protocol node. This protocol serialize / deserializes 
+    the graph packets into a simple format for tunneling.
+
+    When provided `(host, port)`, the node is in client mode and packs one upstream
+    into one downstream.
+
+    When provided `None`, the node is in server mode and unpacks one upstream to
+    one downstream.
     """

@@ -3,6 +3,7 @@ use std::{collections::HashMap, io::{ErrorKind, Read, Write}, sync::Arc};
 use async_trait::async_trait;
 use pyo3::{Borrowed, FromPyObject, PyErr, exceptions::PyValueError, prelude::*, types::PyAny};
 use rustls::{ClientConfig, ClientConnection, Connection as TLSConnection, RootCertStore, ServerConfig, ServerConnection, pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName}};
+use rustls::server::{NoClientAuth, WebPkiClientVerifier, danger::ClientCertVerifier};
 use tokio::{sync::{OwnedMutexGuard, mpsc::{Receiver, Sender, channel}}, task::JoinSet};
 
 /// A universally compatible list of public key encryption schemes
@@ -85,11 +86,21 @@ impl<'a, 'py> FromPyObject<'a, 'py> for PrivateKey {
     }
 }
 
-/// `ClientConfig` or `ServerConfig`
-#[derive(Clone, Debug)]
-enum TLSMode {
-    Server(Arc<ServerConfig>),
-    Client(Arc<ClientConfig>)
+/// Build a `RootCertStore` of trusted anchors from certificates.
+fn root_store(certificates: Vec<CertificateDer<'static>>) -> Result<RootCertStore, webpki::Error> {
+    let mut roots = Vec::with_capacity(certificates.len());
+    // Do not use iterator (deep dark lifetime problems)
+    for certificate in certificates {
+        roots.push(webpki::anchor_from_trusted_cert(&certificate)?.to_owned());
+    }
+    Ok(RootCertStore { roots })
+}
+
+/// Build `RootCertStore` with default `webpki_roots` root certs.
+fn default_root_store() -> RootCertStore {
+    RootCertStore {
+        roots: webpki_roots::TLS_SERVER_ROOTS.to_vec()
+    }
 }
 
 /// TLS server node with one cipher upstream and one plaintext downstream.
@@ -103,10 +114,21 @@ pub struct TLSServerNode {
 
 impl TLSServerNode {
     #[allow(clippy::new_ret_no_self)]
-    pub fn new(certificates: Vec<CertificateDer<'static>>, key: PrivateKeyDer<'static>) -> Result<NodeToken, String> {
+    /// Build a TLS server with given identity.
+    /// 
+    /// When `trusted` is given, builds a mTLS server that verifies client certs against the provided root certs.
+    pub fn new(identity: (Vec<CertificateDer<'static>>, PrivateKeyDer<'static>), trusted: Option<Vec<CertificateDer<'static>>>) -> Result<NodeToken, String> {
+        let client_verifier: Arc<dyn ClientCertVerifier> = match trusted {
+            Some(trusted) => WebPkiClientVerifier::builder(Arc::new(
+                root_store(trusted).map_err(|error| format!("Invalid trusted certificate: {error}"))?
+            ))
+                .build()
+                .map_err(|error| format!("Invalid client certificate verifier: {error}"))?,
+            None => Arc::new(NoClientAuth)
+        };
         let config = ServerConfig::builder()
-            .with_no_client_auth()
-            .with_single_cert(certificates, key)
+            .with_client_cert_verifier(client_verifier)
+            .with_single_cert(identity.0, identity.1)
             .map_err(|error| format!("Invalid certificate or private key: {error}"))?;
         let (signal_sender, signal_receiver) = channel(SIGNAL_BUFFER_SIZE);
         let cipher = NodeUpstreamEndToken::new();
@@ -136,24 +158,23 @@ pub struct TLSClientNode {
 
 impl TLSClientNode {
     #[allow(clippy::new_ret_no_self)]
-    /// A custom list of root certs may be used to replace `webpki_roots`.
-    pub fn new(certs: Option<Vec<CertificateDer<'static>>>) -> Result<NodeToken, webpki::Error> {
-        let certs = match certs {
-            Some(certs) => {
-                let mut roots = Vec::with_capacity(certs.len());
-                // Do not use iterator (deep dark lifetime problems)
-                for cert in certs {
-                    roots.push(webpki::anchor_from_trusted_cert(&cert)?.to_owned());
-                }
-                RootCertStore { roots }
-            },
-            None => RootCertStore {
-                roots: webpki_roots::TLS_SERVER_ROOTS.to_vec()
-            }
+    /// Build a TLS client.
+    /// 
+    /// When `identity` is given, the client may establish mTLS connections.
+    /// 
+    /// When `trusted` is given, it replaces the regular `web_pki` root certs.
+    pub fn new(identity: Option<(Vec<CertificateDer<'static>>, PrivateKeyDer<'static>)>, trusted: Option<Vec<CertificateDer<'static>>>) -> Result<NodeToken, String> {
+        let roots = match trusted {
+            Some(trusted) => root_store(trusted).map_err(|error| format!("Invalid trusted certificate: {error}"))?,
+            None => default_root_store()
         };
-        let config = ClientConfig::builder()
-            .with_root_certificates(certs)
-            .with_no_client_auth();
+        let builder = ClientConfig::builder().with_root_certificates(roots);
+        let config = match identity {
+            Some(identity) => builder
+                .with_client_auth_cert(identity.0, identity.1)
+                .map_err(|error| format!("Invalid certificate or private key: {error}"))?,
+            None => builder.with_no_client_auth(),
+        };
         let (signal_sender, signal_receiver) = channel(SIGNAL_BUFFER_SIZE);
         let clear = NodeUpstreamEndToken::new();
         let cipher = NodeDownstreamEndToken::new();
@@ -171,31 +192,33 @@ impl TLSClientNode {
     }
 }
 
-#[derive(Debug, FromPyObject)]
-pub(crate) enum TLSNodeArg {
-    Server((X509, PrivateKey)),
-    Client(Option<Vec<X509>>)
-}
-
-/// The server certificate chain and private key are taken from `cryptography`
-/// objects.
+/// Build a TLS node. `is_server` or client.
 ///
-/// The certificates may be a single `cryptography.x509.Certificate` or an
-/// iterable of them forming a chain (leaf first). The key must be a
-/// `cryptography` private key: RSA, ECDSA or Ed25519.
+/// `identity` is required for server but not the client. A client may optionally
+/// provide identity to participate in mTLS connections.
+///
+/// In a client, `trusted` replaces the `web_pki` regular root certs. 
+/// In a server, `trusted`, when given, enforces mTLS connection against 
+/// the given root certs.
 #[pyfunction]
-#[pyo3(name = "TLSNode", signature = (arg=TLSNodeArg::Client(None)))]
-pub(crate) fn tls_node(arg: TLSNodeArg) -> PyResult<NodeToken> {
-    match arg {
-        TLSNodeArg::Server((certificates, key)) => TLSServerNode::new(certificates.0, key.0).map_err(PyValueError::new_err),
-        TLSNodeArg::Client(None) => TLSClientNode::new(None).map_err(|_| PyValueError::new_err("Cannot build default certs")),
-        TLSNodeArg::Client(Some(certs)) => TLSClientNode::new(Some(certs.into_iter()
-            .map(|cert| cert.0.into_iter().next())
-            .collect::<Option<Vec<CertificateDer<'_>>>>()
-            .ok_or_else(|| PyValueError::new_err("Cannot build certificates"))?
-        )).map_err(|_| PyValueError::new_err("Cannot build certificates"))
+#[pyo3(name = "TLSNode", signature = (is_server=false, identity=None, trusted=None))]
+pub(crate) fn tls_node(
+    is_server: bool,
+    identity: Option<(X509, PrivateKey)>,
+    trusted: Option<X509>
+) -> PyResult<NodeToken> {
+    let trusted = trusted.map(|chain| chain.0);
+    if is_server {
+        let Some(identity) = identity else {
+            return Err(PyValueError::new_err("TLS server requires a certificate chain"));
+        };
+        TLSServerNode::new((identity.0.0, identity.1.0), trusted).map_err(PyValueError::new_err)
+    } else {
+        TLSClientNode::new(
+            identity.map(|identity| (identity.0.0, identity.1.0)),
+            trusted
+        ).map_err(PyValueError::new_err)
     }
-    
 }
 
 #[async_trait]
@@ -234,6 +257,13 @@ impl Node for TLSClientNode {
             TLSMode::Client(self.config.clone())
         ).await
     }
+}
+
+/// `ClientConfig` or `ServerConfig`
+#[derive(Clone, Debug)]
+enum TLSMode {
+    Server(Arc<ServerConfig>),
+    Client(Arc<ClientConfig>)
 }
 
 /// Shared runtime for both TLS server and client.

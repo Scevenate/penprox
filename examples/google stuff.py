@@ -10,8 +10,8 @@ QUERY = "Why sharks can't eat antimatter"
 def echo(
     obj: Signal | Packet,
     index: int,
-    upstreams: list[NodeUpstreamEnd],
-    downstreams: list[NodeDownstreamEnd],
+    upstreams: tuple[NodeUpstreamEnd, ...],
+    downstreams: tuple[NodeDownstreamEnd, ...],
 ) -> Signal | bool:
     if isinstance(obj, str):
         return True

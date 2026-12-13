@@ -1,33 +1,15 @@
 use crate::sdk::*;
-use std::{collections::{HashMap, hash_map::RandomState}, hash::{BuildHasher, DefaultHasher, Hasher}, net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr}, time::Duration};
+use std::{collections::{HashMap}, net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr}, time::Duration};
 use async_trait::async_trait;
 use moka::future::Cache;
 use pyo3::{exceptions::PyValueError, prelude::*, pyclass, pymethods};
+use rand::RngExt;
 use simple_dns::{CLASS, Name, Packet as DNSPacket, QCLASS, QTYPE, Question, TYPE, rdata::RData};
 use tokio::{net::{UdpSocket}, sync::{OwnedMutexGuard, mpsc::{Receiver, Sender, channel}}, time::{Instant, sleep_until}};
 
 pub const DNS_TIMEOUT: Duration = Duration::from_secs(5);
 pub const DNS_CNAME_DEPTH: u8 = 16;
 pub const DNS_BUFFER_SIZE: usize = 2048;
-
-struct DNSNonce {
-    state: DefaultHasher,
-    counter: usize
-}
-
-impl DNSNonce {
-    fn new() -> Self {
-        Self {
-            state: RandomState::new().build_hasher(),
-            counter: 0
-        }
-    }
-    fn next(&mut self) -> u16 {
-        self.counter += 1;
-        self.state.write_usize(self.counter);
-        self.state.finish() as u16
-    }
-}
 
 /// Helper function that FINs the connections and removes them from `block`.
 /// 
@@ -50,7 +32,8 @@ async fn dns_reject(
 }
 
 /// Stateless wrapper of resolver downstream.
-/// (The user must manage connection state by themselves.)
+///
+/// Where most "DNS" stuff happens.
 enum DNSResolver {
     Socket(UdpSocket),
     End(Sender<DownwardPacket>, OwnedMutexGuard<Receiver<UpwardPacket>>, ConnectionToken)
@@ -59,7 +42,7 @@ enum DNSResolver {
 struct DNSQuery<'a> {
     name: &'a str,
     qtypes: &'a [TYPE],
-    id: u16 // id is just for security, techinically removable if we're fine being attacked
+    id: u16
 }
 
 struct DNSReply<'a> {
@@ -72,6 +55,8 @@ struct DNSReply<'a> {
 impl DNSResolver {
     /// Buffer should be of reasonable size for a DNS packet.
     async fn recv(&mut self, dns_buffer: &mut [u8]) -> Result<DNSReply<'static>, Option<Signal>> {
+        // Leaks memory when this func fails btw
+        // Due to architectural constraints in most cases the best defense is just to leak it
         let box_buffer; // Lifetime extension
         let reply = match self {
             DNSResolver::Socket(socket) => {
@@ -129,7 +114,7 @@ impl DNSResolver {
                 packet.set_flags(simple_dns::PacketFlag::RECURSION_DESIRED);
                 packet.questions.push(Question::new(name, (*qtype).into(), QCLASS::CLASS(CLASS::IN), false));
                 packet.build_bytes_vec_compressed().map_err(|_| {
-                    tracing::debug!("c022d224-e635-4f41-993f-e8ac9b1cdb43"); // Yes, a random uuid because I'm not very sure when it will happen
+                    tracing::debug!("c022d224-e635-4f41-993f-e8ac9b1cdb43"); // Not sure when it happens, just leave a tracable symbol
                     Signal::SIGTERM
                 })?
             };
@@ -305,7 +290,7 @@ impl Node for DNSNode {
         let mut blocked: HashMap<ConnectionToken, Vec<DownwardPacket>> = HashMap::new();
         let mut resolving: HashMap<String, Resolution> = HashMap::new();
         let mut dns_buffer = [0u8; DNS_BUFFER_SIZE];
-        let mut dns_nonce = DNSNonce::new();
+        let mut dns_nonce: rand::rngs::StdRng = rand::make_rng();
         
         loop {
             let deadline = resolving.values().map(|resolution| resolution.deadline).min();
@@ -323,12 +308,21 @@ impl Node for DNSNode {
                     Some(packet) => {
                         let connection = packet.connection().clone();
                         if packet.is_syn() && !connection.is_resolved() {
-                            if let Some(packets) = blocked.get_mut(&connection) {
-                                packets.push(packet);
-                                continue;
-                            };
                             let Host::Domain(domain) = connection.host() else {
                                 unreachable!();
+                            };
+                            // First check if ip string / localhost (short circuit)
+                            if domain == "localhost" {
+                                connection.resolve(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)));
+                                continue
+                            };
+                            if let Ok(ip) = domain.parse::<IpAddr>() {
+                                connection.resolve(ip);
+                                continue
+                            };
+                            // Ignore bad SYNs
+                            if blocked.contains_key(&connection) {
+                                continue;
                             };
                             // Walk the caches to either answer now or find the name to query.
                             let mut name = domain.trim_end_matches('.').to_ascii_lowercase();
@@ -367,7 +361,7 @@ impl Node for DNSNode {
                                     }
                                     let resolution = Resolution {
                                         waiters: vec![connection.clone()],
-                                        id: dns_nonce.next(),
+                                        id: dns_nonce.random(),
                                         deadline: Instant::now() + DNS_TIMEOUT,
                                         budget: DNS_CNAME_DEPTH
                                     };
@@ -443,7 +437,7 @@ impl Node for DNSNode {
                             existing.waiters.extend(resolution.waiters);
                             continue;
                         }
-                        let id = dns_nonce.next();
+                        let id = dns_nonce.random();
                         if resolver.query(DNSQuery { name: &target, qtypes, id }).await.is_err() {
                             if dns_reject(resolution.waiters, &mut blocked, &upstream_sender).await {
                                 return Ok(Some(Signal::SIGTERM));

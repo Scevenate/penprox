@@ -1976,7 +1976,7 @@ impl<T> std::ops::Deref for AbortOnDropHandle<T> {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Bijection<X: Eq + Hash + Clone, Y: Eq + Hash + Clone> {
     x: HashMap<X, Y>,
     y: HashMap<Y, X>
@@ -2014,6 +2014,12 @@ impl<X: Eq + Hash + Clone, Y: Eq + Hash + Clone> Bijection<X, Y> {
     pub fn y_get(&self, y: &Y) -> Option<X> {
         self.y.get(y).cloned()
     }
+    pub fn x_keys(&self) -> Vec<X> {
+        self.x.keys().cloned().collect()
+    }
+    pub fn y_keys(&self) -> Vec<Y> {
+        self.y.keys().cloned().collect()
+    }
     pub fn is_empty(&self) -> bool {
         self.x.is_empty()
     }
@@ -2033,7 +2039,7 @@ impl<X: Eq + Hash + Clone, Y: Eq + Hash + Clone> Bijection<X, Y> {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct BijectionAD<X: Eq + Hash + Clone, Y: Eq + Hash + Clone, D: Clone> {
     x: HashMap<X, (Y, D)>,
     y: HashMap<Y, (X, D)>
@@ -2070,6 +2076,12 @@ impl<X: Eq + Hash + Clone, Y: Eq + Hash + Clone, D: Clone> BijectionAD<X, Y, D> 
     }
     pub fn y_get(&self, y: &Y) -> Option<(X, D)> {
         self.y.get(y).cloned()
+    }
+    pub fn x_keys(&self) -> Vec<X> {
+        self.x.keys().cloned().collect()
+    }
+    pub fn y_keys(&self) -> Vec<Y> {
+        self.y.keys().cloned().collect()
     }
     pub fn is_empty(&self) -> bool {
         self.x.is_empty()

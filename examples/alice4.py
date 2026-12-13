@@ -5,7 +5,9 @@ from pathlib import Path
 from typing import BinaryIO
 
 from cryptography import x509
+from cryptography.hazmat.primitives.asymmetric.ec import EllipticCurvePrivateKey
 from cryptography.hazmat.primitives.serialization import load_pem_private_key
+
 from penprox import *
 
 set_logger(sys.stderr, LogLevel.DEBUG)
@@ -25,8 +27,8 @@ connections: dict[Connection, tuple[BinaryIO, BinaryIO]] = {}
 async def harvest(
     packet: Signal | Packet,
     index: int,
-    upstreams: list[NodeUpstreamEnd],
-    downstreams: list[NodeDownstreamEnd],
+    upstreams: tuple[NodeUpstreamEnd, ...],
+    downstreams: tuple[NodeDownstreamEnd, ...],
 ) -> Signal | bool:
     if isinstance(packet, str):
         return True
@@ -52,11 +54,14 @@ async def harvest(
 
 certificate = x509.load_pem_x509_certificate(Path("./cert.pem").read_bytes())
 private_key = load_pem_private_key(Path("./key.pem").read_bytes(), password=None)
+if not isinstance(private_key, EllipticCurvePrivateKey):
+    print("Invalid key type")
+    sys.exit(1)
 
 graph = \
     SocketNode(("TCP", IPv4Address("10.68.0.16"), 1080)) >> \
-    TLSNode((certificate, private_key)) >> \
-    TLSNode((certificate, private_key)) >> \
+    TLSNode(True, (certificate, private_key)) >> \
+    TLSNode(True, (certificate, private_key)) >> \
     SOCKS5Node() >> \
     PythonNode(harvest, 1, 1) >> \
     SocketNode()

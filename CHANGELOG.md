@@ -6,15 +6,21 @@ Added change log.
 
 Enlarged software MTU.
 
-Merged (downstream) `TCPNode` & `UDPNode` into `SocketNode`.
-
 Added python `cryptography` dependency and related interfaces for better typing and ecosystem integration.
 
-Added `TLSNode` with custom certs and `MTLSNode`.
+Added the PPP protocol and corresponding `PPPNode`.
+
+Added `TLSNode` with custom certs and mutual TLS. Changed the interface.
 
 Added `TUNNode` and `RouterNode`.
 
 Added python constructors for `Packet` and `get_nowait` & `get` for edge ends.
+
+Added some sdk functionalities.
+
+Fixed `DNSNode` using predictable query ID and not resolving `localhost` / ip strings.
+
+Merged (downstream) `TCPNode` & `UDPNode` into `SocketNode`.
 
 Simplified python type identifier `PacketPayload` to `Payload`.
 
