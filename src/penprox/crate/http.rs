@@ -4,7 +4,7 @@ use async_trait::async_trait;
 use pyo3::prelude::*;
 use tokio::{sync::{OwnedMutexGuard, mpsc::{Receiver, Sender, channel}}, task::JoinSet};
 
-const HTTP_HEADER_BUFFER_SIZE: usize = 8192;
+const HTTP_HANDSHAKE_BUFFER_SIZE: usize = 8192;
 
 const HTTP_REPLY_ESTABLISHED: &[u8] = b"HTTP/1.1 200 Connection Established\r\n\r\n";
 const HTTP_REPLY_BAD_REQUEST: &[u8] = b"HTTP/1.1 400 Bad Request\r\n\r\n";
@@ -37,7 +37,7 @@ fn parse_request(buffer: &[u8]) -> HttpRequest {
             }
         },
         Ok(httparse::Status::Partial) => {
-            if buffer.len() > HTTP_HEADER_BUFFER_SIZE {
+            if buffer.len() > HTTP_HANDSHAKE_BUFFER_SIZE {
                 HttpRequest::Invalid
             } else {
                 HttpRequest::Incomplete
@@ -65,7 +65,7 @@ fn parse_reply(buffer: &[u8]) -> HttpReply {
             _ => HttpReply::Invalid
         },
         Ok(httparse::Status::Partial) => {
-            if buffer.len() > HTTP_HEADER_BUFFER_SIZE {
+            if buffer.len() > HTTP_HANDSHAKE_BUFFER_SIZE {
                 HttpReply::Invalid
             } else {
                 HttpReply::Incomplete

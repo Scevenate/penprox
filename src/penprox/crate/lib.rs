@@ -9,6 +9,7 @@ pub mod tun;
 pub mod router;
 pub mod http;
 pub mod ppp;
+pub mod websocket;
 
 #[pyo3::pymodule]
 mod penprox {
@@ -46,4 +47,6 @@ mod penprox {
     use super::ppp::{ppp_node};
     #[pymodule_export]
     use super::http::{http_node};
+    #[pymodule_export]
+    use super::websocket::{websocket_node};
 }

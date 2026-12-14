@@ -400,6 +400,14 @@ def HTTPNode(server: tuple[Host, int] | None = None) -> Node:
     Otherwise, the node runs a server that unwraps upstream http connect requests.
     """
 
+def WebSocketNode(is_server: bool = False, path: str = "/") -> Node:
+    """
+    WebSocket middleware node. `is_server` or client.
+
+    This node is purely a wrapper and is not aware of proxy semantics. Other paths
+    are `404`.
+    """
+
 type Route = tuple[IPv4Address | IPv6Address, int, int]
 
 class RoutingTable:

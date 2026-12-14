@@ -1,7 +1,3 @@
-## Unreleased
-
-Added `RoutingTable.announce` / `deannounce` to route announced CIDRs through a network interface.
-
 ## v1.0.0
 
 A major version bump indicates a destructive API change than a development milestone, although that is the case for this specific version. Happy 1.0 release!
@@ -14,11 +10,11 @@ Added python `cryptography` dependency and related interfaces for better typing 
 
 Added the PPP protocol and corresponding `PPPNode`.
 
-Added `TLSNode` with custom certs and mutual TLS. Changed the interface.
+Added `TLSNode` with custom certs and mutual TLS, and fixed a deadlock problem. Changed the interface.
 
 Added `TUNNode` and `RouterNode`. Provided routing structures and system routing API though `RoutingTable`.
 
-Added `HTTPNode`.
+Added `HTTPNode` and `WebSocketNode`.
 
 Added python constructors for `Packet` and `get_nowait` & `get` for edge ends.
 

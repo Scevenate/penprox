@@ -32,6 +32,8 @@ netstack-smoltcp = "0.2.5"
 simple-dns = "0.13.1"
 rand = "0.10.5"
 httparse = "1.10.1"
+sha1 = "0.10.6"
+base64 = "0.22.1"
 hickory-resolver = { version = "0.26.4", features = ["system-config"] }
 net-route = "0.4.7"
 libc = "0.2"

@@ -185,6 +185,11 @@ impl ConnectionToken {
     pub fn is_resolved(&self) -> bool {
         self.0.ip.get().is_some()
     }
+    /// Create a new connection with the same address that does not share
+    /// memory identity nor buffer with the old one.
+    pub fn clone_new(&self) -> Self {
+        Self::new(self.host(), self.transport(), self.port())
+    }
 }
 
 #[pymethods]

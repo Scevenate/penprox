@@ -283,7 +283,10 @@ async fn tls_run<D: Direction>(
     let trigger_is_cipher = matches!(&mode, TLSMode::Server(_));
     #[allow(clippy::type_complexity)]
     let mut dispatch: HashMap<ConnectionToken, (Sender<D::ForwardPacket>, Sender<D::BackwardPacket>)> = HashMap::new();
-    let mut handlers: JoinSet<(ConnectionToken, Option<Signal>)> = JoinSet::new();
+    // Use two connections (two buffers) for upstream & downstream to avoid deadlock
+    //
+    // They share the same address.
+    let mut handlers: JoinSet<(ConnectionToken, ConnectionToken, Option<Signal>)> = JoinSet::new();
     loop {
         tokio::select! {
             biased;
@@ -301,8 +304,9 @@ async fn tls_run<D: Direction>(
                     tracing::warn!("TLS handler task failed: {error}");
                     continue;
                 }
-                Some(Ok((connection, signal))) => {
-                    dispatch.remove(&connection);
+                Some(Ok((cipher, clear, signal))) => {
+                    dispatch.remove(&cipher);
+                    dispatch.remove(&clear);
                     if let Some(signal) = signal {
                         tracing::warn!("TLS handler returned signal {:?}, propagating", signal);
                         return Ok(Some(signal));
@@ -317,12 +321,15 @@ async fn tls_run<D: Direction>(
                         cipher_sender.send(D::BackwardPacket::new_fin(packet.connection().clone())).await?;
                         continue;
                     }
-                    let connection = packet.connection().clone();
+                    let cipher = packet.connection().clone();
+                    let clear = cipher.clone_new();
                     let (cipher_dispatch, cipher_handler) = channel(CONNECTION_BUFFER_SIZE);
                     let (clear_dispatch, clear_handler) = channel(CONNECTION_BUFFER_SIZE);
-                    dispatch.insert(connection.clone(), (cipher_dispatch, clear_dispatch));
+                    dispatch.insert(cipher.clone(), (cipher_dispatch.clone(), clear_dispatch.clone()));
+                    dispatch.insert(clear.clone(), (cipher_dispatch, clear_dispatch));
                     handlers.spawn(tls_handler::<D>(
-                        connection,
+                        cipher,
+                        clear,
                         cipher_handler,
                         clear_handler,
                         cipher_sender.clone(),
@@ -353,12 +360,15 @@ async fn tls_run<D: Direction>(
                         clear_sender.send(D::ForwardPacket::new_fin(packet.connection().clone())).await?;
                         continue;
                     }
-                    let connection = packet.connection().clone();
+                    let clear = packet.connection().clone();
+                    let cipher = clear.clone_new();
                     let (cipher_dispatch, cipher_handler) = channel(CONNECTION_BUFFER_SIZE);
                     let (clear_dispatch, clear_handler) = channel(CONNECTION_BUFFER_SIZE);
-                    dispatch.insert(connection.clone(), (cipher_dispatch, clear_dispatch));
+                    dispatch.insert(cipher.clone(), (cipher_dispatch.clone(), clear_dispatch.clone()));
+                    dispatch.insert(clear.clone(), (cipher_dispatch, clear_dispatch));
                     handlers.spawn(tls_handler::<D>(
-                        connection,
+                        cipher,
+                        clear,
                         cipher_handler,
                         clear_handler,
                         cipher_sender.clone(),
@@ -388,15 +398,16 @@ async fn tls_run<D: Direction>(
 
 /// Util: Close the one / two (established) side connections with catch `Signal` failure
 async fn tls_close<D: Direction>(
-    connection: ConnectionToken,
+    cipher: ConnectionToken,
+    clear: ConnectionToken,
     cipher_sender: &Sender<D::BackwardPacket>,
     clear_sender: &Sender<D::ForwardPacket>,
     established: bool
 ) -> Option<Signal> {
-    if cipher_sender.send(D::BackwardPacket::new_fin(connection.clone())).await.is_err() {
+    if cipher_sender.send(D::BackwardPacket::new_fin(cipher)).await.is_err() {
         return Some(Signal::SIGTERM);
     }
-    if established && clear_sender.send(D::ForwardPacket::new_fin(connection)).await.is_err() {
+    if established && clear_sender.send(D::ForwardPacket::new_fin(clear)).await.is_err() {
         return Some(Signal::SIGTERM);
     }
     None
@@ -451,7 +462,7 @@ impl TLSStream {
     async fn flush_cipher<D: Direction>(
         &mut self,
         cipher_sender: &Sender<D::BackwardPacket>,
-        connection: &ConnectionToken
+        cipher: &ConnectionToken
     ) -> Result<(), Option<Signal>> {
         let mut tls_buffer = [0u8; PACKET_DATA_SIZE];
         loop {
@@ -463,7 +474,7 @@ impl TLSStream {
                 if count == 0 { // EOF
                     return Err(None);
                 }
-                if cipher_sender.send(D::BackwardPacket::new_data(connection.clone(), tls_buffer[..count].to_vec().into_boxed_slice()).await).await.is_err() {
+                if cipher_sender.send(D::BackwardPacket::new_data(cipher.clone(), tls_buffer[..count].to_vec().into_boxed_slice()).await).await.is_err() {
                     return Err(Some(Signal::SIGTERM));
                 }
             }
@@ -491,7 +502,7 @@ impl TLSStream {
     async fn flush_plaintext<D: Direction>(
         &mut self,
         clear_sender: &Sender<D::ForwardPacket>,
-        connection: &ConnectionToken
+        clear: &ConnectionToken
     ) -> Result<(), Option<Signal>> {
         let mut plain_buffer = [0u8; PACKET_DATA_SIZE];
         loop {
@@ -507,7 +518,7 @@ impl TLSStream {
                     }
                 }
             };
-            if clear_sender.send(D::ForwardPacket::new_data(connection.clone(), data).await).await.is_err() {
+            if clear_sender.send(D::ForwardPacket::new_data(clear.clone(), data).await).await.is_err() {
                 return Err(Some(Signal::SIGTERM));
             }
         }
@@ -518,11 +529,12 @@ impl TLSStream {
         &mut self,
         cipher_sender: &Sender<D::BackwardPacket>,
         clear_sender: &Sender<D::ForwardPacket>,
-        connection: &ConnectionToken
+        cipher: &ConnectionToken,
+        clear: &ConnectionToken
     ) -> Result<(), Option<Signal>> {
         loop { // rustls needs a clear out buffer so alternating loop is necessary
-            self.flush_cipher::<D>(cipher_sender, connection).await?;
-            self.flush_plaintext::<D>(clear_sender, connection).await?;
+            self.flush_cipher::<D>(cipher_sender, cipher).await?;
+            self.flush_plaintext::<D>(clear_sender, clear).await?;
             if self.cipher_buffer.is_empty() || !self.connection.wants_read() {
                 return Ok(());
             }
@@ -533,7 +545,8 @@ impl TLSStream {
 /// Takes over control until handshake is finished.
 #[tracing::instrument(name="tls_handshake", skip_all)]
 async fn tls_handshake<D: Direction>(
-    connection: ConnectionToken,
+    cipher: ConnectionToken,
+    clear: ConnectionToken,
     cipher_receiver: &mut Receiver<D::ForwardPacket>,
     clear_receiver: &mut Receiver<D::BackwardPacket>,
     cipher_sender: &Sender<D::BackwardPacket>,
@@ -547,41 +560,42 @@ async fn tls_handshake<D: Direction>(
             Ok(tls) => TLSConnection::Server(tls),
             Err(error) => {
                 tracing::debug!("Cannot create TLS connection: {error}");
-                if cipher_sender.send(D::BackwardPacket::new_fin(connection)).await.is_err() {
+                if cipher_sender.send(D::BackwardPacket::new_fin(cipher)).await.is_err() {
                     return Err(Some(Signal::SIGTERM));
                 }
                 return Err(None);
             }
         },
         TLSMode::Client(config) => {
-            let server_name = match connection.host() {
+            let server_name = match cipher.host() {
                 Host::Domain(domain) => ServerName::try_from(domain).ok(),
                 Host::IpAddr(ip_addr) => Some(ServerName::from(ip_addr))
             };
             let Some(server_name) = server_name else {
                 tracing::debug!("Cannot derive TLS server name");
-                return Err(tls_close::<D>(connection, cipher_sender, clear_sender, established).await);
+                return Err(tls_close::<D>(cipher, clear, cipher_sender, clear_sender, established).await);
             };
             match ClientConnection::new(config.clone(), server_name) {
                 Ok(tls) => TLSConnection::Client(tls),
                 Err(error) => {
                     tracing::debug!("Cannot create TLS connection: {error}");
-                    return Err(tls_close::<D>(connection, cipher_sender, clear_sender, established).await);
+                    return Err(tls_close::<D>(cipher, clear, cipher_sender, clear_sender, established).await);
                 }
             }
         }
     };
     let mut tls = TLSStream::new(connection_tls);
-    let mut queue: Vec<D::BackwardPacket> = Vec::new(); // emptied carriers for clear data already handed to rustls during the handshake; holding them keeps the connection permits backpressuring the clear side
+    // Hold permits for backpressure
+    let mut queue: Vec<D::BackwardPacket> = Vec::new();
     if is_client {
-        if cipher_sender.send(D::BackwardPacket::new_syn(connection.clone())).await.is_err() {
+        if cipher_sender.send(D::BackwardPacket::new_syn(cipher.clone())).await.is_err() {
             return Err(Some(Signal::SIGTERM));
         }
         established = true;
-        match tls.flush_cipher::<D>(cipher_sender, &connection).await {
+        match tls.flush_cipher::<D>(cipher_sender, &cipher).await {
             Ok(()) => {}
             Err(Some(signal)) => return Err(Some(signal)),
-            Err(None) => return Err(tls_close::<D>(connection, cipher_sender, clear_sender, established).await)
+            Err(None) => return Err(tls_close::<D>(cipher, clear, cipher_sender, clear_sender, established).await)
         }
     }
     loop {
@@ -589,25 +603,25 @@ async fn tls_handshake<D: Direction>(
             biased;
             packet = cipher_receiver.recv() => {
                 let Some(packet) = packet else {
-                    return Err(tls_close::<D>(connection, cipher_sender, clear_sender, established).await);
+                    return Err(tls_close::<D>(cipher, clear, cipher_sender, clear_sender, established).await);
                 };
                 let detached: DetachedPacket = packet.into();
                 match detached {
                     DetachedPacket::Data(attached) => {
                         tls.push_cipher(&attached.data);
-                        match tls.flush_cipher::<D>(cipher_sender, &connection).await {
+                        match tls.flush_cipher::<D>(cipher_sender, &cipher).await {
                             Ok(()) => {}
                             Err(Some(signal)) => return Err(Some(signal)),
-                            Err(None) => return Err(tls_close::<D>(connection, cipher_sender, clear_sender, established).await)
+                            Err(None) => return Err(tls_close::<D>(cipher, clear, cipher_sender, clear_sender, established).await)
                         }
                         if !tls.is_handshaking() {
                             break;
                         }
                     },
-                    DetachedPacket::FIN(_) => return Err(tls_close::<D>(connection, cipher_sender, clear_sender, established).await),
+                    DetachedPacket::FIN(_) => return Err(tls_close::<D>(cipher, clear, cipher_sender, clear_sender, established).await),
                     DetachedPacket::SYN(_) => {
                         tracing::debug!("Received invalid SYN packet");
-                        if cipher_sender.send(D::BackwardPacket::new_fin(connection)).await.is_err() {
+                        if cipher_sender.send(D::BackwardPacket::new_fin(cipher)).await.is_err() {
                             return Err(Some(Signal::SIGTERM));
                         }
                         return Err(None);
@@ -616,20 +630,20 @@ async fn tls_handshake<D: Direction>(
             },
             packet = clear_receiver.recv() => {
                 let Some(mut packet) = packet else {
-                    return Err(tls_close::<D>(connection, cipher_sender, clear_sender, established).await);
+                    return Err(tls_close::<D>(cipher, clear, cipher_sender, clear_sender, established).await);
                 };
                 if packet.is_syn() {
-                    if clear_sender.send(D::ForwardPacket::new_fin(connection)).await.is_err() {
+                    if clear_sender.send(D::ForwardPacket::new_fin(clear)).await.is_err() {
                         return Err(Some(Signal::SIGTERM));
                     }
                     return Err(None);
                 } else if packet.is_fin() {
-                    return Err(tls_close::<D>(connection, cipher_sender, clear_sender, established).await);
+                    return Err(tls_close::<D>(cipher, clear, cipher_sender, clear_sender, established).await);
                 } else {
                     // Keep emptied packets attached to backpressure
                     let data = std::mem::replace(packet.data_mut().expect("Clear data packet has data"), Vec::new().into_boxed_slice());
                     if tls.push_plaintext(&data).is_err() {
-                        return Err(tls_close::<D>(connection, cipher_sender, clear_sender, established).await);
+                        return Err(tls_close::<D>(cipher, clear, cipher_sender, clear_sender, established).await);
                     }
                     queue.push(packet);
                 }
@@ -638,15 +652,15 @@ async fn tls_handshake<D: Direction>(
     }
     tracing::debug!("Established TLS connection");
     if !is_client {
-        if clear_sender.send(D::ForwardPacket::new_syn(connection.clone())).await.is_err() {
+        if clear_sender.send(D::ForwardPacket::new_syn(clear.clone())).await.is_err() {
             return Err(Some(Signal::SIGTERM));
         }
         established = true;
     }
-    match tls.flush::<D>(cipher_sender, clear_sender, &connection).await {
+    match tls.flush::<D>(cipher_sender, clear_sender, &cipher, &clear).await {
         Ok(()) => {}
         Err(Some(signal)) => return Err(Some(signal)),
-        Err(None) => return Err(tls_close::<D>(connection, cipher_sender, clear_sender, established).await)
+        Err(None) => return Err(tls_close::<D>(cipher, clear, cipher_sender, clear_sender, established).await)
     }
     queue.clear();
     Ok(tls)
@@ -655,16 +669,17 @@ async fn tls_handshake<D: Direction>(
 /// Actual handler of the TLS connection. Handshake + forward loop.
 #[tracing::instrument(name="tls_handler", skip_all)]
 async fn tls_handler<D: Direction>(
-    connection: ConnectionToken,
+    cipher: ConnectionToken,
+    clear: ConnectionToken,
     mut cipher_receiver: Receiver<D::ForwardPacket>,
     mut clear_receiver: Receiver<D::BackwardPacket>,
     cipher_sender: Sender<D::BackwardPacket>,
     clear_sender: Sender<D::ForwardPacket>,
     mode: TLSMode
-) -> (ConnectionToken, Option<Signal>) {
-    let mut tls = match tls_handshake::<D>(connection.clone(), &mut cipher_receiver, &mut clear_receiver, &cipher_sender, &clear_sender, mode).await {
+) -> (ConnectionToken, ConnectionToken, Option<Signal>) {
+    let mut tls = match tls_handshake::<D>(cipher.clone(), clear.clone(), &mut cipher_receiver, &mut clear_receiver, &cipher_sender, &clear_sender, mode).await {
         Ok(tls) => tls,
-        Err(signal) => return (connection, signal)
+        Err(signal) => return (cipher, clear, signal)
     };
     // Established: relay transparently.
     loop {
@@ -672,58 +687,58 @@ async fn tls_handler<D: Direction>(
             biased;
             packet = cipher_receiver.recv() => {
                 let Some(packet) = packet else {
-                    return (connection.clone(), tls_close::<D>(connection, &cipher_sender, &clear_sender, true).await);
+                    return (cipher.clone(), clear.clone(), tls_close::<D>(cipher, clear, &cipher_sender, &clear_sender, true).await);
                 };
                 let detached: DetachedPacket = packet.into();
                 match detached {
                     DetachedPacket::Data(attached) => {
                         tls.push_cipher(&attached.data);
-                        match tls.flush::<D>(&cipher_sender, &clear_sender, &connection).await {
+                        match tls.flush::<D>(&cipher_sender, &clear_sender, &cipher, &clear).await {
                             Ok(()) => {}
-                            Err(Some(signal)) => return (connection, Some(signal)),
-                            Err(None) => return (connection.clone(), tls_close::<D>(connection, &cipher_sender, &clear_sender, true).await)
+                            Err(Some(signal)) => return (cipher, clear, Some(signal)),
+                            Err(None) => return (cipher.clone(), clear.clone(), tls_close::<D>(cipher, clear, &cipher_sender, &clear_sender, true).await)
                         }
                     },
                     DetachedPacket::FIN(_) => {
                         tls.send_close_notify();
-                        let _ = tls.flush::<D>(&cipher_sender, &clear_sender, &connection).await;
-                        return (connection.clone(), tls_close::<D>(connection, &cipher_sender, &clear_sender, true).await);
+                        let _ = tls.flush::<D>(&cipher_sender, &clear_sender, &cipher, &clear).await;
+                        return (cipher.clone(), clear.clone(), tls_close::<D>(cipher, clear, &cipher_sender, &clear_sender, true).await);
                     },
                     DetachedPacket::SYN(_) => {
                         tracing::debug!("Received invalid SYN packet");
-                        if cipher_sender.send(D::BackwardPacket::new_fin(connection.clone())).await.is_err() {
-                            return (connection, Some(Signal::SIGTERM));
+                        if cipher_sender.send(D::BackwardPacket::new_fin(cipher.clone())).await.is_err() {
+                            return (cipher, clear, Some(Signal::SIGTERM));
                         }
-                        return (connection, None);
+                        return (cipher, clear, None);
                     }
                 }
             },
             packet = clear_receiver.recv() => {
                 let Some(packet) = packet else {
-                    return (connection.clone(), tls_close::<D>(connection, &cipher_sender, &clear_sender, true).await);
+                    return (cipher.clone(), clear.clone(), tls_close::<D>(cipher, clear, &cipher_sender, &clear_sender, true).await);
                 };
                 let detached: DetachedPacket = packet.into();
                 match detached {
                     DetachedPacket::Data(attached) => {
                         if tls.push_plaintext(&attached.data).is_err() {
-                            return (connection.clone(), tls_close::<D>(connection, &cipher_sender, &clear_sender, true).await);
+                            return (cipher.clone(), clear.clone(), tls_close::<D>(cipher, clear, &cipher_sender, &clear_sender, true).await);
                         }
-                        match tls.flush::<D>(&cipher_sender, &clear_sender, &connection).await {
+                        match tls.flush::<D>(&cipher_sender, &clear_sender, &cipher, &clear).await {
                             Ok(()) => {}
-                            Err(Some(signal)) => return (connection, Some(signal)),
-                            Err(None) => return (connection.clone(), tls_close::<D>(connection, &cipher_sender, &clear_sender, true).await)
+                            Err(Some(signal)) => return (cipher, clear, Some(signal)),
+                            Err(None) => return (cipher.clone(), clear.clone(), tls_close::<D>(cipher, clear, &cipher_sender, &clear_sender, true).await)
                         }
                     },
                     DetachedPacket::FIN(_) => {
                         tls.send_close_notify();
-                        let _ = tls.flush::<D>(&cipher_sender, &clear_sender, &connection).await;
-                        return (connection.clone(), tls_close::<D>(connection, &cipher_sender, &clear_sender, true).await);
+                        let _ = tls.flush::<D>(&cipher_sender, &clear_sender, &cipher, &clear).await;
+                        return (cipher.clone(), clear.clone(), tls_close::<D>(cipher, clear, &cipher_sender, &clear_sender, true).await);
                     },
                     DetachedPacket::SYN(_) => {
-                        if clear_sender.send(D::ForwardPacket::new_fin(connection.clone())).await.is_err() {
-                            return (connection, Some(Signal::SIGTERM));
+                        if clear_sender.send(D::ForwardPacket::new_fin(clear.clone())).await.is_err() {
+                            return (cipher, clear, Some(Signal::SIGTERM));
                         }
-                        return (connection, None);
+                        return (cipher, clear, None);
                     }
                 }
             }
