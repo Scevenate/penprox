@@ -325,7 +325,7 @@ def PythonNode(
     """
 
 def DNSNode(
-        resolver: Host = IPv4Address("1.1.1.1"),  # noqa: B008
+        resolver: Host | None = None,
         middleware: bool = True,
         size: int = 5000,
         ttl: float = 300,
@@ -336,6 +336,8 @@ def DNSNode(
     """
     Node for DNS. Intercepts & blocks new connections with unresolved domain,
     releasing after resolution.
+
+    Uses system DNS NS when no resolver is explicitly given.
     
     When `middleware` is true, the node runs in middleware mode. The node
     will have one upstream and one downstream, acts purely as a middleware
@@ -378,18 +380,24 @@ def TLSNode(
 
 def SOCKS5Node(server: tuple[Host, int] | None = None) -> Node:
     """
-    SOCKS5 node. Only supports `CONNECT`; Does not support authentication.
+    SOCKS5 node. Only supports `CONNECT`; Does not support authentication, 
+    does not bother DNS. Has one upstream & one downstream (wrapper middleware).
 
-    When provided `(host, port)`, the node is in client mode:
-    - Reads the proxied session from one upstream.
-    - Initiates the SOCKS5 connection with the remote server through one downstream.
+    When provided `(host, port)`, the node runs a client that wraps upstream connections
+    into downstream socks5 requests.
 
-    When provided `None`, the node is in server mode:
-    - Accepts one upstream SOCKS5 client request.
-    - Sends the proxied session to one downstream.
+    Otherwise, the node runs a server that unwraps upstream socks5 requests.
+    """
 
-    The host of an inbound SOCKS5 request is faithfully translated into the
-    session host without bothering DNS.
+def HTTPNode(server: tuple[Host, int] | None = None) -> Node:
+    """
+    HTTP `CONNECT` proxy node. Only supports `CONNECT`. Does not bother DNS.
+    Has one upstream & one downstream. (wrapper middleware)
+
+    When provided `(host, port)`, the node runs a client that wraps upstream connections
+    into downstream http connect requests.
+
+    Otherwise, the node runs a server that unwraps upstream http connect requests.
     """
 
 type Route = tuple[IPv4Address | IPv6Address, int, int]
@@ -412,6 +420,20 @@ class RoutingTable:
     def route(self, ip: IPv4Address | IPv6Address) -> int | None:
         """
         Routes ip to a downstream index. Returns `None` if none matches.
+        """
+    async def announce(self, to: int, device: str) -> None:
+        """
+        **Adding system routes require priviliges.**
+
+        Announce system routes for a given index to a network interface.
+        """
+    async def deannounce(self, to: int) -> None:
+        """
+        Remove the system routes previously announced for `to`.
+        """
+    async def deannounce_all(self) -> None:
+        """
+        Remove all announced system routes.
         """
 
 def RouterNode(

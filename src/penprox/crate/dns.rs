@@ -176,10 +176,13 @@ pub struct DNSNode {
 
 impl DNSNode {
     #[allow(clippy::new_ret_no_self)]
-    pub fn new(mut resolver: Host, port: u16, middleware: bool, mode: AddressMode, size: u64, ttl: Duration) -> Result<NodeToken, &'static str> {
-        let Some(resolver) = resolver.wait_resolve() else {
-            tracing::error!("Invalid host");
-            return Err("Invalid host");
+    pub fn new(resolver: Option<Host>, middleware: bool, mode: AddressMode, size: u64, ttl: Duration, port: u16) -> Result<NodeToken, &'static str> {
+        let resolver = match resolver {
+            Some(mut host) => host.wait_resolve().ok_or("Invalid resolver")?,
+            None => {
+                let (conf, _opts) = hickory_resolver::system_conf::read_system_conf().map_err(|_| "Cannot read system DNS config")?;
+                conf.name_servers.get(0).ok_or("Cannot read system DNS config: No resolver found")?.ip
+            }
         };
         let (signal_sender, signal_receiver) = channel(SIGNAL_BUFFER_SIZE);
         let upstream = NodeUpstreamEndToken::new();
@@ -237,15 +240,15 @@ impl DNSNode {
 #[pymethods]
 impl DNSNode {
     #[new]
-    #[pyo3(signature = (resolver = Host::IpAddr(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1))), middleware = true, size = 5000, ttl = 300.0, *, mode = AddressMode::V4, port = 53))]
+    #[pyo3(signature = (resolver = None, middleware = true, size = 5000, ttl = 300.0, *, mode = AddressMode::V4, port = 53))]
     #[allow(clippy::new_ret_no_self)]
     // Port is deferred in argv because it's very unlikely that you'll ever need it
-    fn python_new(resolver: Host, middleware: bool, size: u64, ttl: f64, mode: AddressMode, port: u16) -> PyResult<NodeToken> {
+    fn python_new(resolver: Option<Host>, middleware: bool, size: u64, ttl: f64, mode: AddressMode, port: u16) -> PyResult<NodeToken> {
         if ttl <= 0.0 {
             tracing::error!("Invalid TTL");
             return Err(PyValueError::new_err("Invalid TTL"));
         }
-        Self::new(resolver, port, middleware, mode, size, Duration::from_secs_f64(ttl)).map_err(PyValueError::new_err)
+        Self::new(resolver, middleware, mode, size, Duration::from_secs_f64(ttl), port).map_err(PyValueError::new_err)
     }
 }
 
