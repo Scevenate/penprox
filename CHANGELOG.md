@@ -8,13 +8,13 @@ Enlarged software MTU.
 
 Added python `cryptography` dependency and related interfaces for better typing and ecosystem integration.
 
-Added the PPP protocol and corresponding `PPPNode`.
+Added the PPP protocol and corresponding `PPPNode`. 
 
-Added `TLSNode` with custom certs and mutual TLS, and fixed a deadlock problem. Changed the interface.
+Added `HTTPNode` and `WebSocketNode`.
 
 Added `TUNNode` and `RouterNode`. Provided routing structures and system routing API though `RoutingTable`.
 
-Added `HTTPNode` and `WebSocketNode`.
+Added `TLSNode` with custom certs and mutual TLS, and fixed a deadlock problem. Changed the interface.
 
 Added python constructors for `Packet` and `get_nowait` & `get` for edge ends.
 
@@ -26,4 +26,4 @@ Merged (downstream) `TCPNode` & `UDPNode` into `SocketNode`.
 
 Simplified python type identifier `PacketPayload` to `Payload`.
 
-Changed python callback arg to fix mismatch problem and supply some context object to avoid overwhelming injections.
+Changed python callback arg to fix mismatch problem and supply some context object to avoid spamming dependency injections.

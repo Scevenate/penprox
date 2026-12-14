@@ -5,4 +5,4 @@
 > [!NOTE]
 > Project in development. See [examples](./examples/) for some ideas.
 
-Penprox is a library for declaratively scripting network applications. Draw a custom graph in python and the app will run on multithreaded tokio.
+Penprox is a library for scripting network applications. It is designed to provide transparent connectivity in complicated & highly constrained network environments.
