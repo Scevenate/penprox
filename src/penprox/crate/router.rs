@@ -1,24 +1,8 @@
-use std::{collections::HashMap, ffi::CString, io, net::{IpAddr, Ipv4Addr, Ipv6Addr}, sync::{Arc, Mutex as MutexStd, OnceLock}};
+use std::{collections::HashMap, net::{IpAddr, Ipv4Addr, Ipv6Addr}, sync::{Arc, Mutex as MutexStd}};
 use async_trait::async_trait;
-use pyo3::{Borrowed, FromPyObject, IntoPyObject, exceptions::{PyRuntimeError, PyValueError}, prelude::*, pyclass, pyfunction, pymethods, types::{PyFrozenSet, PyTuple}};
+use pyo3::{Borrowed, FromPyObject, IntoPyObject, exceptions::PyValueError, prelude::*, pyclass, pyfunction, pymethods, types::{PyFrozenSet, PyTuple}};
 use tokio::{sync::mpsc::{Receiver, Sender, channel}, task::JoinSet};
 use crate::sdk::*;
-
-pub fn routing_table_handle() -> &'static net_route::Handle {
-    static ROUTING_TABLE_HANDLE: OnceLock<net_route::Handle> = OnceLock::new();
-    ROUTING_TABLE_HANDLE.get_or_init(|| net_route::Handle::new().expect("Cannot initialize routing table handle"))
-}
-
-/// Network interface name to index
-fn ifindex(device: &str) -> io::Result<u32> {
-    let name = CString::new(device).map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "interface name contains a NUL byte"))?;
-    let index = unsafe { libc::if_nametoindex(name.as_ptr()) };
-    if index == 0 {
-        Err(io::Error::last_os_error())
-    } else {
-        Ok(index)
-    }
-}
 
 /// CIDR -> index
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -136,12 +120,11 @@ impl<'py> IntoPyObject<'py> for PyRoute {
     }
 }
 
-/// Sorted list of routes. Also interface for routing table manipulation.
+/// Sorted list of routes.
 #[derive(Debug, Default, Clone)]
 pub struct RoutingTable {
     ipv4: Vec<Ipv4Route>,
     ipv6: Vec<Ipv6Route>,
-    announced: Vec<(usize, Vec<net_route::Route>)>
 }
 
 impl RoutingTable {
@@ -154,47 +137,23 @@ impl RoutingTable {
             match item.extract::<PyRoute>()? {
                 PyRoute::Ipv4(ipv4) => table.insert_ipv4(ipv4),
                 PyRoute::Ipv6(ipv6) => table.insert_ipv6(ipv6),
-            }.expect("New routing table was announced");
+            };
         };
         Ok(table)
     }
-    pub fn insert_ipv4(&mut self, route: Ipv4Route) -> Result<(), ()> {
-        for announced in self.announced.iter() {
-            if announced.0 == route.to {
-                return Err(())
-            }
-        }
+    pub fn insert_ipv4(&mut self, route: Ipv4Route) {
         self.ipv4.push(route);
         self.ipv4.sort_by_key(|route| std::cmp::Reverse(route.prefix));
-        Ok(())
     }
-    pub fn insert_ipv6(&mut self, route: Ipv6Route) -> Result<(), ()> {
-        for announced in self.announced.iter() {
-            if announced.0 == route.to {
-                return Err(())
-            }
-        }
+    pub fn insert_ipv6(&mut self, route: Ipv6Route) {
         self.ipv6.push(route);
         self.ipv6.sort_by_key(|route| std::cmp::Reverse(route.prefix));
-        Ok(())
     }
-    pub fn remove_ipv4(&mut self, route: &Ipv4Route) -> Result<(), ()> {
-        for announced in self.announced.iter() {
-            if announced.0 == route.to {
-                return Err(())
-            }
-        }
+    pub fn remove_ipv4(&mut self, route: &Ipv4Route) {
         self.ipv4.retain(|existing| !(existing.ip == route.ip && existing.prefix == route.prefix));
-        Ok(())
     }
-    pub fn remove_ipv6(&mut self, route: &Ipv6Route) -> Result<(), ()> {
-        for announced in self.announced.iter() {
-            if announced.0 == route.to {
-                return Err(())
-            }
-        }
+    pub fn remove_ipv6(&mut self, route: &Ipv6Route) {
         self.ipv6.retain(|existing| !(existing.ip == route.ip && existing.prefix == route.prefix));
-        Ok(())
     }
     pub fn route_ipv4(&self, ip: Ipv4Addr) -> Option<usize> {
         self.ipv4.iter().find(|route| route.contains(ip)).map(|route| route.to)
@@ -227,84 +186,23 @@ impl RoutingTableToken {
     fn new(set: Bound<'_, PyFrozenSet>) -> PyResult<Self> {
         Ok(Self(Arc::new(MutexStd::new(RoutingTable::from_frozen_set(&set)?))))
     }
-    pub fn insert(&self, route: PyRoute) -> PyResult<()> {
+    pub fn insert(&self, route: PyRoute) {
         match route {
             PyRoute::Ipv4(ipv4) => self.0.lock().expect("Routing table is poisoned").insert_ipv4(ipv4),
             PyRoute::Ipv6(ipv6) => self.0.lock().expect("Routing table is poisoned").insert_ipv6(ipv6)
-        }.map_err(|_| PyRuntimeError::new_err("Routes to this destination is announced!"))
+        }
     }
-    pub fn remove(&self, route: PyRoute) -> PyResult<()> {
+    pub fn remove(&self, route: PyRoute) {
         match route {
             PyRoute::Ipv4(ipv4) => self.0.lock().expect("Routing table is poisoned").remove_ipv4(&ipv4),
             PyRoute::Ipv6(ipv6) => self.0.lock().expect("Routing table is poisoned").remove_ipv6(&ipv6)
-        }.map_err(|_| PyRuntimeError::new_err("Routes to this destination is announced!"))
+        }
     }
     pub fn route(&self, ip: IpAddr) -> Option<usize> {
         match ip {
             IpAddr::V4(ipv4) => self.0.lock().expect("Routing table is poisoned").route_ipv4(ipv4),
             IpAddr::V6(ipv6) => self.0.lock().expect("Routing table is poisoned").route_ipv6(ipv6)
         }
-    }
-    /// Add system routes for `to` to a network interface
-    pub async fn announce(&self, to: usize, device: String) -> PyResult<()> {
-        let ifindex = ifindex(&device).map_err(|error| {
-            PyRuntimeError::new_err(format!("Cannot resolve interface {device}: {error}"))
-        })?;
-        let (remove, add) = {
-            let mut table = self.0.lock().expect("Routing table is poisoned");
-            let remove = table.announced.iter().position(|announced| announced.0 == to)
-                .map(|position| table.announced.swap_remove(position).1)
-                .unwrap_or_default();
-            let mut add = Vec::new();
-            for route in table.ipv4.iter().filter(|route| route.to == to) {
-                let mask = u32::MAX.checked_shl(32 - route.prefix as u32).unwrap_or(0);
-                let network = Ipv4Addr::from(u32::from(route.ip) & mask);
-                add.push(net_route::Route::new(IpAddr::V4(network), route.prefix).with_ifindex(ifindex));
-            }
-            for route in table.ipv6.iter().filter(|route| route.to == to) {
-                let mask = u128::MAX.checked_shl(128 - route.prefix as u32).unwrap_or(0);
-                let network = Ipv6Addr::from(u128::from(route.ip) & mask);
-                add.push(net_route::Route::new(IpAddr::V6(network), route.prefix).with_ifindex(ifindex));
-            }
-            table.announced.push((to, add.clone()));
-            (remove, add)
-        };
-        let handle = routing_table_handle();
-        for route in &remove {
-            let _ = handle.delete(route).await; // Maybe it's gone or whatever
-        }
-        for route in &add {
-            handle.add(route).await.map_err(|error| {
-                PyRuntimeError::new_err(format!("Cannot announce route {route:?}: {error}"))
-            })?;
-        }
-        Ok(())
-    }
-    /// Remove the system routes previously announced for downstream `to`.
-    pub async fn deannounce(&self, to: usize) -> PyResult<()> {
-        let remove = {
-            let mut table = self.0.lock().expect("Routing table is poisoned");
-            table.announced.iter().position(|announced| announced.0 == to)
-                .map(|position| table.announced.swap_remove(position).1)
-                .unwrap_or_default()
-        };
-        let handle = routing_table_handle();
-        for route in &remove {
-            let _ = handle.delete(route).await; // Maybe it's gone or whatever
-        }
-        Ok(())
-    }
-    /// Remove all announced system routes
-    pub async fn deannounce_all(&self) -> PyResult<()> {
-        let remove = {
-            let mut table = self.0.lock().expect("Routing table is poisoned");
-            table.announced.drain(..).flat_map(|announced| announced.1).collect::<Vec<_>>()
-        };
-        let handle = routing_table_handle();
-        for route in &remove {
-            let _ = handle.delete(route).await; // Maybe it's gone or whatever
-        }
-        Ok(())
     }
 }
 

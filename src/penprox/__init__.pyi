@@ -429,20 +429,6 @@ class RoutingTable:
         """
         Routes ip to a downstream index. Returns `None` if none matches.
         """
-    async def announce(self, to: int, device: str) -> None:
-        """
-        **Adding system routes require priviliges.**
-
-        Announce system routes for a given index to a network interface.
-        """
-    async def deannounce(self, to: int) -> None:
-        """
-        Remove the system routes previously announced for `to`.
-        """
-    async def deannounce_all(self) -> None:
-        """
-        Remove all announced system routes.
-        """
 
 def RouterNode(
         downstreams: int,

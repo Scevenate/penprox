@@ -873,7 +873,7 @@ impl PyPacketToken {
         for chunk in payload.as_bytes().chunks(PACKET_DATA_SIZE) {
             result.push(Self::new(connection.clone(), PyPayload::Data(Box::from(chunk))));
         };
-        PyList::new(py, result.into_iter())
+        PyList::new(py, result)
     }
     fn is_attached_data(&self) -> PyResult<bool> {
         let guard = self.0.lock().expect("Packet is poisoned");

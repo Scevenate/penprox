@@ -181,7 +181,7 @@ impl DNSNode {
             Some(mut host) => host.wait_resolve().ok_or("Invalid resolver")?,
             None => {
                 let (conf, _opts) = hickory_resolver::system_conf::read_system_conf().map_err(|_| "Cannot read system DNS config")?;
-                conf.name_servers.get(0).ok_or("Cannot read system DNS config: No resolver found")?.ip
+                conf.name_servers.first().ok_or("Cannot read system DNS config: No resolver found")?.ip
             }
         };
         let (signal_sender, signal_receiver) = channel(SIGNAL_BUFFER_SIZE);

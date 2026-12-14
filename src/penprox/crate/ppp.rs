@@ -63,14 +63,14 @@ pub enum PPPFrame {
 }
 
 impl PPPFrame {
-    pub fn new(frame_type: u8, payload: &[u8]) -> Box<[u8]> {
+    pub fn build(frame_type: u8, payload: &[u8]) -> Box<[u8]> {
         let mut frame = Vec::with_capacity(PPP_HEADER_SIZE + payload.len());
         frame.push(frame_type);
         frame.extend_from_slice(&(payload.len() as u16).to_be_bytes());
         frame.extend_from_slice(payload);
         frame.into_boxed_slice()
     }
-    pub fn new_syn(ticket: u32, host: &Host, transport: Transport, port: u16) -> Box<[u8]> {
+    pub fn build_syn(ticket: u32, host: &Host, transport: Transport, port: u16) -> Box<[u8]> {
         let mut payload = Vec::with_capacity(1 + PPP_TICKET_SIZE + 3 + 1 + 16);
         payload.push(PPP_VERSION);
         payload.extend_from_slice(&ticket.to_be_bytes());
@@ -96,22 +96,23 @@ impl PPPFrame {
                 payload.extend_from_slice(&bytes[..length]);
             }
         }
-        PPPFrame::new(PPP_TYPE_SYN, &payload)
+        PPPFrame::build(PPP_TYPE_SYN, &payload)
     }
     /// `data` must be at most `PPP_MAX_DATA` bytes.
-    pub fn new_data(ticket: u32, data: &[u8]) -> Box<[u8]> {
+    pub fn build_data(ticket: u32, data: &[u8]) -> Box<[u8]> {
         let mut payload = Vec::with_capacity(PPP_TICKET_SIZE + data.len());
         payload.extend_from_slice(&ticket.to_be_bytes());
         payload.extend_from_slice(data);
-        PPPFrame::new(PPP_TYPE_DATA, &payload)
+        PPPFrame::build(PPP_TYPE_DATA, &payload)
     }
-    pub fn new_fin(ticket: u32) -> Box<[u8]> {
-        PPPFrame::new(PPP_TYPE_FIN, &ticket.to_be_bytes())
+    pub fn build_fin(ticket: u32) -> Box<[u8]> {
+        PPPFrame::build(PPP_TYPE_FIN, &ticket.to_be_bytes())
     }    
     /// Pollable buffer deserializer that drains every complete frame.
     /// Incomplete trailing bytes are kept.
     /// 
     /// `Err(())` signals a malformed stream that cannot be further deserealized.
+    #[allow(clippy::result_unit_err)]
     pub fn deserialze(buffer: &mut Vec<u8>) -> Result<Vec<PPPFrame>, ()> {
         let mut frames = Vec::new();
         let mut offset = 0;
@@ -427,7 +428,7 @@ async fn ppp_pack<D: Direction>(
             };
             let tunnel = ppp_establish::<D>(tunnel, host, *port, transport_sender).await?;
             let ticket = ppp_next_ticket(tickets, next_ticket, connection.clone());
-            let frame = PPPFrame::new_syn(ticket, &connection.host(), connection.transport(), connection.port());
+            let frame = PPPFrame::build_syn(ticket, &connection.host(), connection.transport(), connection.port());
             ppp_send::<D>(transport_sender, &tunnel, frame).await
         },
         DetachedPacket::Data(detached) => {
@@ -439,7 +440,7 @@ async fn ppp_pack<D: Direction>(
                 return Ok(());
             };
             for chunk in detached.data.chunks(PPP_MAX_DATA) {
-                ppp_send::<D>(transport_sender, &tunnel, PPPFrame::new_data(ticket, chunk)).await?;
+                ppp_send::<D>(transport_sender, &tunnel, PPPFrame::build_data(ticket, chunk)).await?;
             }
             Ok(())
         },
@@ -450,7 +451,7 @@ async fn ppp_pack<D: Direction>(
             let Some(tunnel) = tunnel.clone() else {
                 return Ok(());
             };
-            ppp_send::<D>(transport_sender, &tunnel, PPPFrame::new_fin(ticket)).await
+            ppp_send::<D>(transport_sender, &tunnel, PPPFrame::build_fin(ticket)).await
         }
     }
 }

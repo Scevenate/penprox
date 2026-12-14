@@ -1,3 +1,7 @@
+## v1.0.1
+
+Removed system routing table related functionalities for clarity and compatibility.
+
 ## v1.0.0
 
 A major version bump indicates a destructive API change than a development milestone, although that is the case for this specific version. Happy 1.0 release!

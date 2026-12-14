@@ -336,6 +336,7 @@ impl WebSocketStream {
 }
 
 /// Return code of inbound drain + pump
+#[allow(clippy::upper_case_acronyms)] // Bro who writes Eof
 enum Pump {
     Ok,
     EOF,
