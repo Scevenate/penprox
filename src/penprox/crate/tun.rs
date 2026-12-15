@@ -9,6 +9,20 @@ use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use tokio::{io::{AsyncReadExt, AsyncWriteExt}, sync::mpsc::{Receiver, Sender, channel}, task::JoinSet, time::{Instant, sleep_until}};
 
+/// Two-phase, lazily built TUN device.
+///
+/// This wrapper turns device-building into two phases because, `async_build`
+/// would require runtime startup build, but routing table needs if_index mount
+/// in `build_sync` before that.
+#[derive(Default)]
+struct DeviceSlot(Option<tun_rs::SyncDevice>);
+
+impl std::fmt::Debug for DeviceSlot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DeviceSlot").field("built", &self.0.is_some()).finish()
+    }
+}
+
 /// Node listening to an upstream TUN device.
 /// Translates packets by a network stack.
 #[derive(Debug)]
@@ -19,12 +33,42 @@ pub struct TUNNode {
     ipv4: Option<(Ipv4Addr, u8)>,
     /// `(address, prefix_length)`.
     ipv6: Option<(Ipv6Addr, u8)>,
-    /// Device name
+    // Device stuff:
+    device: DeviceSlot,
     name: Option<String>,
     mtu: u16
 }
 
 impl TUNNode {
+    /// Util: Build a device from self config.
+    fn builder(&self) -> tun_rs::DeviceBuilder {
+        let mut builder = tun_rs::DeviceBuilder::new();
+        if let Some(name) = &self.name {
+            builder = builder.name(name);
+        }
+        if let Some((address, prefix)) = self.ipv4 {
+            builder = builder.ipv4(address, prefix, None);
+        }
+        if let Some((address, prefix)) = self.ipv6 {
+            builder = builder.ipv6(address, prefix);
+        }
+        builder.mtu(self.mtu)
+    }
+    /// Build a sync device and return `if_index`.
+    pub fn interface_index(&mut self) -> std::io::Result<u32> {
+        if self.device.0.is_none() {
+            let device = self.builder().build_sync()?;
+            self.device.0 = Some(device);
+        }
+        self.device.0.as_ref().expect("TUN device was just built").if_index()
+    }
+    /// Build a sync device and take it. (Runtime ownership)
+    fn take_device(&mut self) -> std::io::Result<tun_rs::SyncDevice> {
+        match self.device.0.take() {
+            Some(device) => Ok(device),
+            None => self.builder().build_sync()
+        }
+    }
     #[allow(clippy::new_ret_no_self)]
     pub fn new(
         ipv4: Option<(Ipv4Addr, u8)>,
@@ -41,7 +85,8 @@ impl TUNNode {
                 ipv4,
                 ipv6,
                 name,
-                mtu
+                mtu,
+                device: DeviceSlot::default()
             }),
             signal_sender,
             NodeUpstreamInterface::new(vec![]),
@@ -59,7 +104,8 @@ pub(crate) fn tun_node(
     mtu: u16
 ) -> PyResult<NodeToken> {
     // By version 0.30.1 pyo3 only implements `FromPyObject` for `IpAddr`
-    // PRed this, hope this will get fixed soon...
+    //
+    // Should be added in the very near future...
     let ipv4 = ipv4
         .map(|(address, prefix)| match address {
             IpAddr::V4(address) => Ok((address, prefix)),
@@ -83,19 +129,14 @@ impl Node for TUNNode {
         let mut receiver = self.downstream.receiver().map_err(GraphError::from)?;
         self.signal_receiver.clear();
 
-        // Do not move to new, need tokio context to build_async
-        let mut builder = tun_rs::DeviceBuilder::new();
-        if let Some(name) = &self.name {
-            builder = builder.name(name);
-        }
-        if let Some((address, prefix)) = self.ipv4 {
-            builder = builder.ipv4(address, prefix, None);
-        }
-        if let Some((address, prefix)) = self.ipv6 {
-            builder = builder.ipv6(address, prefix);
-        }
-        let device = Arc::new(builder.mtu(self.mtu).build_async().map_err(|error| {
+        // First phase build (May be done ahead of time, if previously requested)
+        let sync_device = self.take_device().map_err(|error| {
             tracing::error!("Cannot build TUN device: {error}");
+            GraphError::NodeError
+        })?;
+        // Second phase build (Must at async runtime)
+        let device = Arc::new(tun_rs::AsyncDevice::new(sync_device).map_err(|error| {
+            tracing::error!("Cannot register TUN device: {error}");
             GraphError::NodeError
         })?);
 

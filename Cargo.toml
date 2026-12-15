@@ -1,6 +1,6 @@
 [package]
 name = "penprox"
-version = "1.1.0"
+version = "1.1.1"
 edition = "2024"
 license = "Unlicense"
 readme = "README.md"
@@ -37,4 +37,4 @@ sha1 = "0.10.6"
 base64 = "0.22.1"
 hickory-resolver = { version = "0.26.4", features = ["system-config"] }
 uuid = { version = "1.29.3", features = ["v4"] }
-url = "2.5.9"
+net-route = "0.4.7"

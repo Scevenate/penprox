@@ -1688,6 +1688,10 @@ impl NodeToken {
             downstreams
         }
     }
+
+    pub fn node(&self) -> Result<OwnedMutexGuard<Box<dyn Node>>, TokenAccessError> {
+        self.node.clone().try_lock_owned().or(Err(TokenAccessError::Occupied))
+    }
     
     /// Lock & run as rust `Future`.
     /// 

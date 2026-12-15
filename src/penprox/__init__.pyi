@@ -290,6 +290,8 @@ def TUNNode(
     a private network stack. Has one downstream.
     
     `ipv4`, `ipv6` are CIDR. TUN device accepts a `name` and `MTU`.
+
+    The TUN will be automatically destroyed when the process exits.
     """
 
 type PythonNodeCallback = Callable[
@@ -433,6 +435,16 @@ class RoutingTable:
     def route(self, ip: IPv4Address | IPv6Address) -> int | None:
         """
         Routes ip to a downstream index. Returns `None` if none matches.
+        """
+    async def announce(self, tun_node: Node) -> None:
+        """
+        **Installing system routes requires elevated privileges.**
+
+        Announce system routes for every IP range in this table to a `TUNNode`.
+
+        The provided node must be a `TUNNode` that is currently not running.
+
+        The rules will be automatically removed when the TUN is destroyed.
         """
 
 def RouterNode(

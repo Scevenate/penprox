@@ -1,8 +1,16 @@
-use std::{collections::HashMap, net::{IpAddr, Ipv4Addr, Ipv6Addr}, sync::{Arc, Mutex as MutexStd}};
+use std::{any::Any, collections::HashMap, net::{IpAddr, Ipv4Addr, Ipv6Addr}, sync::{Arc, Mutex as MutexStd, OnceLock}};
 use async_trait::async_trait;
-use pyo3::{Borrowed, FromPyObject, IntoPyObject, exceptions::PyValueError, prelude::*, pyclass, pyfunction, pymethods, types::{PyFrozenSet, PyTuple}};
+use futures::future::join_all;
+use pyo3::{Borrowed, FromPyObject, IntoPyObject, exceptions::{PyOSError, PyRuntimeError, PyValueError}, prelude::*, pyclass, pyfunction, pymethods, types::{PyFrozenSet, PyTuple}};
 use tokio::{sync::mpsc::{Receiver, Sender, channel}, task::JoinSet};
 use crate::sdk::*;
+use crate::tun::TUNNode;
+
+/// Process-wide handle to the system routing table.
+pub fn routing_handle() -> &'static net_route::Handle {
+    static ROUTING_HANDLE: OnceLock<net_route::Handle> = OnceLock::new();
+    ROUTING_HANDLE.get_or_init(|| net_route::Handle::new().expect("Cannot initialize the system routing table handle"))
+}
 
 /// CIDR -> index
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -173,6 +181,21 @@ impl RoutingTable {
     pub fn ipv6(&self) -> &Vec<Ipv6Route> {
         &self.ipv6
     }
+    /// Property method that builds `net_route` route to `if_index` from stored routes.
+    fn system_routes(&self, if_index: u32) -> Vec<net_route::Route> {
+        let mut routes = Vec::with_capacity(self.ipv4.len() + self.ipv6.len());
+        for route in &self.ipv4 {
+            let mask = u32::MAX.checked_shl(32 - route.prefix as u32).unwrap_or(0);
+            let network = Ipv4Addr::from(u32::from(route.ip) & mask);
+            routes.push(net_route::Route::new(IpAddr::V4(network), route.prefix).with_ifindex(if_index));
+        }
+        for route in &self.ipv6 {
+            let mask = u128::MAX.checked_shl(128 - route.prefix as u32).unwrap_or(0);
+            let network = Ipv6Addr::from(u128::from(route.ip) & mask);
+            routes.push(net_route::Route::new(IpAddr::V6(network), route.prefix).with_ifindex(if_index));
+        }
+        routes
+    }
 }
 
 /// Routing table with interior mutability, also python type.
@@ -203,6 +226,32 @@ impl RoutingTableToken {
             IpAddr::V4(ipv4) => self.0.lock().expect("Routing table is poisoned").route_ipv4(ipv4),
             IpAddr::V6(ipv6) => self.0.lock().expect("Routing table is poisoned").route_ipv6(ipv6)
         }
+    }
+    /// Announce system routes to `if_index` for all routes in the table
+    pub async fn announce(&self, tun_node: &NodeToken) -> PyResult<()> {
+        let handle = routing_handle();
+        let if_index = {
+            let node: &mut dyn Any = &mut **tun_node.node()?;
+            let tun = node.downcast_mut::<TUNNode>()
+                .ok_or_else(|| PyValueError::new_err("`announce` expects a TUNNode"))?;
+            tun.interface_index().map_err(|error| {
+                PyRuntimeError::new_err(format!("Cannot resolve TUN interface: {error}"))
+            })?
+        };
+        let adds = self.0
+            .lock()
+            .expect("Routing table is poisoned")
+            .system_routes(if_index)
+            .into_iter()
+            .map(async |route| {
+                handle.add(&route).await
+            });
+        for result in join_all(adds).await {
+            if let Err(err) = result {
+                return Err(PyOSError::new_err(format!("OS Error: {:?}", err.raw_os_error())))
+            }
+        };
+        Ok(())
     }
 }
 
