@@ -1,3 +1,9 @@
+## v1.1.0
+
+Added pathless mode to `WebSocketNode`; Fixed http path not escaped.
+
+Added static SAN mode for `TLSNode`.
+
 ## v1.0.1
 
 Removed system routing table related functionalities for clarity and compatibility.

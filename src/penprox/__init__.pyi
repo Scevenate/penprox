@@ -362,7 +362,8 @@ type PrivateKey = (
 def TLSNode(
         is_server: bool = False,
         identity: tuple[x509.Certificate | Iterable[x509.Certificate], PrivateKey] | None = None,
-        trusted: x509.Certificate | Iterable[x509.Certificate] | None = None
+        trusted: x509.Certificate | Iterable[x509.Certificate] | None = None,
+        static_server_san: str | None = None
     ) -> Node:
     """
     TLS node, a client / server middleware. `is_server` or client.
@@ -371,11 +372,14 @@ def TLSNode(
     - `identity` is an optional argument that gives the node capability to
     establish mTLS connections.
     - `trusted`, when given, replaces the built-in regular list of root certs.
+    - `static_server_san` verifies the server's SAN against the expected identity
+    instead of its network location.
 
     In a server:
     - `identity` is required.
     - `trusted`, when given, allows and enforces mTLS connections against
     the given list of root certs.
+    - `static_server_san` unused.
     """
 
 def SOCKS5Node(server: tuple[Host, int] | None = None) -> Node:
@@ -400,12 +404,13 @@ def HTTPNode(server: tuple[Host, int] | None = None) -> Node:
     Otherwise, the node runs a server that unwraps upstream http connect requests.
     """
 
-def WebSocketNode(is_server: bool = False, path: str = "/") -> Node:
+def WebSocketNode(is_server: bool = False, path: str | None = None) -> Node:
     """
-    WebSocket middleware node. `is_server` or client.
-
-    This node is purely a wrapper and is not aware of proxy semantics. Other paths
-    are `404`.
+    WebSocket middleware node. `is_server` or client. This node is purely a wrapper
+    and is not aware of proxy semantics. 
+    
+    When no path is given, the server accepts whatever paths and the client sends 
+    a random `/<uuid4>` path per request. This is recommended to prevent poisoned cache.
     """
 
 type Route = tuple[IPv4Address | IPv6Address, int, int]

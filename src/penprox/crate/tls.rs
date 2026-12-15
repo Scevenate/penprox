@@ -2,7 +2,8 @@ use crate::sdk::*;
 use std::{collections::HashMap, io::{ErrorKind, Read, Write}, sync::Arc};
 use async_trait::async_trait;
 use pyo3::{Borrowed, FromPyObject, PyErr, exceptions::PyValueError, prelude::*, types::PyAny};
-use rustls::{ClientConfig, ClientConnection, Connection as TLSConnection, RootCertStore, ServerConfig, ServerConnection, pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName}};
+use rustls::{ClientConfig, ClientConnection, Connection as TLSConnection, DigitallySignedStruct, Error as RustlsError, RootCertStore, ServerConfig, ServerConnection, SignatureScheme, pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName, UnixTime}};
+use rustls::client::{WebPkiServerVerifier, danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier}};
 use rustls::server::{NoClientAuth, WebPkiClientVerifier, danger::ClientCertVerifier};
 use tokio::{sync::{OwnedMutexGuard, mpsc::{Receiver, Sender, channel}}, task::JoinSet};
 
@@ -12,44 +13,6 @@ pub const CRYPTOGRAPHY_PRIVATE_KEY_CLASSES: [(&str, &str); 3] = [
     ("ec", "EllipticCurvePrivateKey"),
     ("ed25519", "Ed25519PrivateKey")
 ];
-
-/// Try read a single `cryptography.x509.Certificate` as DER.
-fn extract_certificate(object: &Bound<'_, PyAny>) -> PyResult<CertificateDer<'static>> {
-    let py = object.py();
-    let certificate = py.import("cryptography.x509")?.getattr("Certificate")?;
-    if !object.is_instance(&certificate)? {
-        return Err(PyValueError::new_err("Expected a cryptography.x509.Certificate"));
-    }
-    let der_encoding = py.import("cryptography.hazmat.primitives.serialization")?.getattr("DER")?;
-    let der = object.call_method1("public_bytes", (der_encoding,))?.extract::<Vec<u8>>()?;
-    Ok(CertificateDer::from(der))
-}
-
-/// Try read a `cryptography` private key as PKCS#8 DER.
-fn extract_key(object: &Bound<'_, PyAny>) -> PyResult<PrivateKeyDer<'static>> {
-    let py = object.py();
-    let mut is_private_key = false;
-    for (module, name) in CRYPTOGRAPHY_PRIVATE_KEY_CLASSES {
-        let module = format!("cryptography.hazmat.primitives.asymmetric.{module}");
-        if object.is_instance(&py.import(&module)?.getattr(name)?)? {
-            is_private_key = true;
-            break;
-        }
-    }
-    if !is_private_key {
-        return Err(PyValueError::new_err(
-            "Expected a cryptography private key (RSA, ECDSA or Ed25519)"
-        ));
-    }
-    let serialization = py.import("cryptography.hazmat.primitives.serialization")?;
-    let encoding = serialization.getattr("Encoding")?.getattr("DER")?;
-    let format = serialization.getattr("PrivateFormat")?.getattr("PKCS8")?;
-    let no_encryption = serialization.getattr("NoEncryption")?.call0()?;
-    let der = object
-        .call_method1("private_bytes", (encoding, format, no_encryption))?
-        .extract::<Vec<u8>>()?;
-    Ok(PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(der)))
-}
 
 /// An X.509 certificate chain
 #[derive(Clone, Debug)]
@@ -75,6 +38,18 @@ impl<'a, 'py> FromPyObject<'a, 'py> for X509 {
     }
 }
 
+/// Python `cryptography.x509.Certificate` to rust `CertificateDer`.
+fn extract_certificate(object: &Bound<'_, PyAny>) -> PyResult<CertificateDer<'static>> {
+    let py = object.py();
+    let certificate = py.import("cryptography.x509")?.getattr("Certificate")?;
+    if !object.is_instance(&certificate)? {
+        return Err(PyValueError::new_err("Expected a cryptography.x509.Certificate"));
+    }
+    let der_encoding = py.import("cryptography.hazmat.primitives.serialization")?.getattr("DER")?;
+    let der = object.call_method1("public_bytes", (der_encoding,))?.extract::<Vec<u8>>()?;
+    Ok(CertificateDer::from(der))
+}
+
 /// A DER private key of type `CRYPTOGRAPHY_PRIVATE_KEY_CLASSES`.
 #[derive(Debug)]
 pub struct PrivateKey(pub PrivateKeyDer<'static>);
@@ -86,7 +61,33 @@ impl<'a, 'py> FromPyObject<'a, 'py> for PrivateKey {
     }
 }
 
-/// Build a `RootCertStore` of trusted anchors from certificates.
+/// Python `cryptography.hazmat.primitives.asymmetric` private key to rust PKCS#8 PrivateDer.
+fn extract_key(object: &Bound<'_, PyAny>) -> PyResult<PrivateKeyDer<'static>> {
+    let py = object.py();
+    let mut is_private_key = false;
+    for (module, name) in CRYPTOGRAPHY_PRIVATE_KEY_CLASSES {
+        let module = format!("cryptography.hazmat.primitives.asymmetric.{module}");
+        if object.is_instance(&py.import(&module)?.getattr(name)?)? {
+            is_private_key = true;
+            break;
+        }
+    }
+    if !is_private_key {
+        return Err(PyValueError::new_err(
+            "Expected a cryptography private key (RSA, ECDSA or Ed25519)"
+        ));
+    }
+    let serialization = py.import("cryptography.hazmat.primitives.serialization")?;
+    let encoding = serialization.getattr("Encoding")?.getattr("DER")?;
+    let format = serialization.getattr("PrivateFormat")?.getattr("PKCS8")?;
+    let no_encryption = serialization.getattr("NoEncryption")?.call0()?;
+    let der = object
+        .call_method1("private_bytes", (encoding, format, no_encryption))?
+        .extract::<Vec<u8>>()?;
+    Ok(PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(der)))
+}
+
+/// `From` for foreign type
 fn root_store(certificates: Vec<CertificateDer<'static>>) -> Result<RootCertStore, webpki::Error> {
     let mut roots = Vec::with_capacity(certificates.len());
     // Do not use iterator (deep dark lifetime problems)
@@ -96,10 +97,58 @@ fn root_store(certificates: Vec<CertificateDer<'static>>) -> Result<RootCertStor
     Ok(RootCertStore { roots })
 }
 
-/// Build `RootCertStore` with default `webpki_roots` root certs.
+/// `Default` for foreign type
 fn default_root_store() -> RootCertStore {
     RootCertStore {
         roots: webpki_roots::TLS_SERVER_ROOTS.to_vec()
+    }
+}
+
+/// Custom `ServerCertVerifier` that wraps `WebPkiServerVerifier` with static SAN check
+#[derive(Debug)]
+struct StaticServerNameVerifier {
+    inner: Arc<WebPkiServerVerifier>,
+    server_name: ServerName<'static>
+}
+
+impl ServerCertVerifier for StaticServerNameVerifier {
+    fn verify_server_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        intermediates: &[CertificateDer<'_>],
+        _server_name: &ServerName<'_>,
+        ocsp_response: &[u8],
+        now: UnixTime
+    ) -> Result<ServerCertVerified, RustlsError> {
+        self.inner.verify_server_cert(
+            end_entity,
+            intermediates,
+            &self.server_name,
+            ocsp_response,
+            now
+        )
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct
+    ) -> Result<HandshakeSignatureValid, RustlsError> {
+        self.inner.verify_tls12_signature(message, cert, dss)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct
+    ) -> Result<HandshakeSignatureValid, RustlsError> {
+        self.inner.verify_tls13_signature(message, cert, dss)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.inner.supported_verify_schemes()
     }
 }
 
@@ -163,12 +212,30 @@ impl TLSClientNode {
     /// When `identity` is given, the client may establish mTLS connections.
     /// 
     /// When `trusted` is given, it replaces the regular `web_pki` root certs.
-    pub fn new(identity: Option<(Vec<CertificateDer<'static>>, PrivateKeyDer<'static>)>, trusted: Option<Vec<CertificateDer<'static>>>) -> Result<NodeToken, String> {
+    /// 
+    /// When `static_server_san` is given, the server certificate is verified
+    /// against this static name instead of the connection's network location.
+    pub fn new(identity: Option<(Vec<CertificateDer<'static>>, PrivateKeyDer<'static>)>, trusted: Option<Vec<CertificateDer<'static>>>, static_server_san: Option<String>) -> Result<NodeToken, String> {
         let roots = match trusted {
             Some(trusted) => root_store(trusted).map_err(|error| format!("Invalid trusted certificate: {error}"))?,
             None => default_root_store()
         };
-        let builder = ClientConfig::builder().with_root_certificates(roots);
+        let builder = match static_server_san {
+            Some(san) => {
+                let server_name = ServerName::try_from(san)
+                    .map_err(|_| "Invalid static server SAN".to_string())?;
+                let verifier = WebPkiServerVerifier::builder(Arc::new(roots))
+                    .build()
+                    .map_err(|error| format!("Invalid server certificate verifier: {error}"))?;
+                ClientConfig::builder()
+                    .dangerous()
+                    .with_custom_certificate_verifier(Arc::new(StaticServerNameVerifier {
+                        inner: verifier,
+                        server_name
+                    }))
+            },
+            None => ClientConfig::builder().with_root_certificates(roots)
+        };
         let config = match identity {
             Some(identity) => builder
                 .with_client_auth_cert(identity.0, identity.1)
@@ -201,11 +268,12 @@ impl TLSClientNode {
 /// In a server, `trusted`, when given, enforces mTLS connection against 
 /// the given root certs.
 #[pyfunction]
-#[pyo3(name = "TLSNode", signature = (is_server=false, identity=None, trusted=None))]
+#[pyo3(name = "TLSNode", signature = (is_server=false, identity=None, trusted=None, static_server_san=None))]
 pub(crate) fn tls_node(
     is_server: bool,
     identity: Option<(X509, PrivateKey)>,
-    trusted: Option<X509>
+    trusted: Option<X509>,
+    static_server_san: Option<String>
 ) -> PyResult<NodeToken> {
     let trusted = trusted.map(|chain| chain.0);
     if is_server {
@@ -216,7 +284,8 @@ pub(crate) fn tls_node(
     } else {
         TLSClientNode::new(
             identity.map(|identity| (identity.0.0, identity.1.0)),
-            trusted
+            trusted,
+            static_server_san
         ).map_err(PyValueError::new_err)
     }
 }

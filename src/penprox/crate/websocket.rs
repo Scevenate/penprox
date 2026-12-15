@@ -2,6 +2,7 @@ use crate::sdk::*;
 use std::{collections::HashMap, net::IpAddr, sync::Arc};
 use async_trait::async_trait;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
+use percent_encoding::{AsciiSet, CONTROLS, utf8_percent_encode};
 use pyo3::prelude::*;
 use sha1::{Digest, Sha1};
 use tokio::{sync::{OwnedMutexGuard, mpsc::{Receiver, Sender, channel}}, task::JoinSet};
@@ -30,6 +31,23 @@ const WEBSOCKET_OPCODE_PING: u8 = 0x9;
 const WEBSOCKET_OPCODE_PONG: u8 = 0xA;
 
 const WEBSOCKET_CLOSE_PROTOCOL_ERROR: [u8; 2] = [0x03, 0xEA];
+
+const WEBSOCKET_PATH_ENCODE_SET: &AsciiSet = &CONTROLS
+    .add(b' ')
+    .add(b'"')
+    .add(b'#')
+    .add(b'<')
+    .add(b'>')
+    .add(b'`')
+    .add(b'?')
+    .add(b'{')
+    .add(b'}')
+    .add(b'%');
+
+// We actually don't need a decode method btw
+fn encode_path(path: &str) -> String {
+    utf8_percent_encode(path, WEBSOCKET_PATH_ENCODE_SET).to_string()
+}
 
 /// Get field in headers by case-insensitive name
 fn header<'a>(headers: &'a [httparse::Header<'a>], name: &str) -> Option<&'a [u8]> {
@@ -73,7 +91,7 @@ enum Upgrade {
 }
 
 /// Parse a server-side WebSocket upgrade request, validating `path`.
-fn parse_upgrade(buffer: &[u8], path: &str) -> Upgrade {
+fn parse_upgrade(buffer: &[u8], path: &Option<Arc<str>>) -> Upgrade {
     let mut headers = [httparse::EMPTY_HEADER; 32];
     let mut request = httparse::Request::new(&mut headers);
     match request.parse(buffer) {
@@ -85,7 +103,7 @@ fn parse_upgrade(buffer: &[u8], path: &str) -> Upgrade {
                 return Upgrade::BadRequest;
             }
             let request_path = target.split('?').next().unwrap_or(target);
-            if request_path != path {
+            if let Some(path) = path && **path != *request_path {
                 return Upgrade::NotFound;
             }
             let Some(upgrade) = header(request.headers, "Upgrade") else {
@@ -182,14 +200,18 @@ fn build_accept(key: &str) -> Box<[u8]> {
 }
 
 /// Build a client handshake request.
-fn build_upgrade(path: &str, host: &Host, port: u16, key: &str) -> Box<[u8]> {
+fn build_upgrade(path: &Option<Arc<str>>, host: &Host, port: u16, key: &str) -> Box<[u8]> {
     let authority = match host {
         Host::Domain(domain) => format!("{domain}:{port}"),
         Host::IpAddr(IpAddr::V4(ip_addr)) => format!("{ip_addr}:{port}"),
         Host::IpAddr(IpAddr::V6(ip_addr)) => format!("[{ip_addr}]:{port}")
     };
+    let request_path = match path {
+        Some(path) => &**path,
+        None => &format!("/{}", uuid::Uuid::new_v4())
+    };
     format!(
-        "GET {path} HTTP/1.1\r\nHost: {authority}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n\r\n"
+        "GET {request_path} HTTP/1.1\r\nHost: {authority}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n\r\n"
     ).into_bytes().into_boxed_slice()
 }
 
@@ -402,7 +424,7 @@ async fn websocket_handshake<D: Direction>(
     transport_sender: &Sender<D::BackwardPacket>,
     session_sender: &Sender<D::ForwardPacket>,
     is_server: bool,
-    path: &str
+    path: Option<Arc<str>>
 ) -> Result<(WebSocketStream, Vec<Box<[u8]>>), Option<Signal>> {
     if is_server {
         let mut buffer = Vec::new();
@@ -417,7 +439,7 @@ async fn websocket_handshake<D: Direction>(
                     match detached {
                         DetachedPacket::Data(attached) => {
                             buffer.extend_from_slice(&attached.data);
-                            match parse_upgrade(&buffer, path) {
+                            match parse_upgrade(&buffer, &path) {
                                 Upgrade::Incomplete => continue,
                                 Upgrade::BadRequest => {
                                     tracing::debug!("Invalid WebSocket upgrade request");
@@ -475,7 +497,7 @@ async fn websocket_handshake<D: Direction>(
         }
     } else {
         let key = generate_key();
-        let request = build_upgrade(path, &connection.host(), connection.port(), &key);
+        let request = build_upgrade(&path, &connection.host(), connection.port(), &key);
         if transport_sender.send(D::BackwardPacket::new_syn(connection.clone())).await.is_err() {
             return Err(Some(Signal::SIGTERM));
         }
@@ -551,7 +573,7 @@ async fn websocket_handler<D: Direction>(
     transport_sender: Sender<D::BackwardPacket>,
     session_sender: Sender<D::ForwardPacket>,
     is_server: bool,
-    path: Arc<str>
+    path: Option<Arc<str>>
 ) -> (ConnectionToken, Option<Signal>) {
     let (mut stream, queue) = match websocket_handshake::<D>(
         connection.clone(),
@@ -560,7 +582,7 @@ async fn websocket_handler<D: Direction>(
         &transport_sender,
         &session_sender,
         is_server,
-        &path
+        path
     ).await {
         Ok(established) => established,
         Err(signal) => return (connection, signal)
@@ -657,12 +679,12 @@ pub struct WebSocketServerNode {
     transport: NodeUpstreamEndToken,
     session: NodeDownstreamEndToken,
     signal_receiver: Receiver<Signal>,
-    path: Arc<str>
+    path: Option<Arc<str>>
 }
 
 impl WebSocketServerNode {
     #[allow(clippy::new_ret_no_self)]
-    pub fn new(path: String) -> NodeToken {
+    pub fn new(path: Option<String>) -> NodeToken {
         let (signal_sender, signal_receiver) = channel(SIGNAL_BUFFER_SIZE);
         let transport = NodeUpstreamEndToken::new();
         let session = NodeDownstreamEndToken::new();
@@ -671,7 +693,7 @@ impl WebSocketServerNode {
                 transport: transport.clone(),
                 session: session.clone(),
                 signal_receiver,
-                path: Arc::from(path)
+                path: path.map(|p| Arc::from(encode_path(&p)))
             }),
             signal_sender,
             NodeUpstreamInterface::new(vec![transport]),
@@ -688,12 +710,12 @@ pub struct WebSocketClientNode {
     session: NodeUpstreamEndToken,
     transport: NodeDownstreamEndToken,
     signal_receiver: Receiver<Signal>,
-    path: Arc<str>
+    path: Option<Arc<str>>
 }
 
 impl WebSocketClientNode {
     #[allow(clippy::new_ret_no_self)]
-    pub fn new(path: String) -> NodeToken {
+    pub fn new(path: Option<String>) -> NodeToken {
         let (signal_sender, signal_receiver) = channel(SIGNAL_BUFFER_SIZE);
         let session = NodeUpstreamEndToken::new();
         let transport = NodeDownstreamEndToken::new();
@@ -702,7 +724,7 @@ impl WebSocketClientNode {
                 session: session.clone(),
                 transport: transport.clone(),
                 signal_receiver,
-                path: Arc::from(path)
+                path: path.map(|p| Arc::from(encode_path(&p)))
             }),
             signal_sender,
             NodeUpstreamInterface::new(vec![session]),
@@ -715,8 +737,8 @@ impl WebSocketClientNode {
 ///
 /// A WebSocket node is a trivial wrapper middleware without proxy semantics.
 #[pyfunction]
-#[pyo3(name = "WebSocketNode", signature = (is_server=false, path="/".to_string()))]
-pub(crate) fn websocket_node(is_server: bool, path: String) -> PyResult<NodeToken> {
+#[pyo3(name = "WebSocketNode", signature = (is_server=false, path=None))]
+pub(crate) fn websocket_node(is_server: bool, path: Option<String>) -> PyResult<NodeToken> {
     if is_server {
         Ok(WebSocketServerNode::new(path))
     } else {
@@ -774,7 +796,7 @@ async fn websocket_run<D: Direction>(
     mut session_receiver: OwnedMutexGuard<Receiver<D::BackwardPacket>>,
     signal_receiver: &mut Receiver<Signal>,
     is_server: bool,
-    path: Arc<str>
+    path: Option<Arc<str>>
 ) -> Result<Option<Signal>, GraphError> {
     signal_receiver.clear();
     let trigger_is_transport = is_server;
@@ -882,5 +904,41 @@ async fn websocket_run<D: Direction>(
                 None => return Ok(None)
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn test_encode() {
+        let websocket_client = WebSocketClientNode::new(Some(r"/Beep ^^&&%%//\\/\/   Boop ".to_string()));
+        let websocket_server = WebSocketServerNode::new(Some(r"/Beep ^^&&%%//\\/\/   Boop ".to_string()));
+        let graph_source = websocket_client.upstreams().get(0).expect("WebSocketNode has no upstream");
+        let graph_destination = websocket_server.downstreams().get(0).expect("WebSocketNode has no downstream");
+        let source = NodeDownstreamEndToken::new();
+        let destination = NodeUpstreamEndToken::new();
+        source.connect(&graph_source);
+        destination.connect(&graph_destination);
+        websocket_client.downstreams().connect(&websocket_server.upstreams()).expect("Cannot connect nodes");
+        let graph = GraphNode::new(vec![websocket_client, websocket_server]);
+        let rt_graph = graph.clone();
+        let handle = std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("Cannot build tokio runtime");
+            rt.block_on(rt_graph.run()).expect("Cannot run graph").expect("Graph died");
+        });
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("Cannot build tokio runtime");
+        rt.block_on(async move {
+            let connection = ConnectionToken::new(Host::Domain("Beep Boop".to_string()), Transport::TCP, 53);
+            let sender = source.sender().expect("Cannot get sender");
+            let mut receiver = destination.receiver().expect("Cannot get receiver");
+            sender.send(DownwardPacket::SYN(connection.clone())).await.expect("Cannot send SYN");
+            assert!(matches!(receiver.recv().await, Some(DownwardPacket::SYN(_))));
+            sender.send(DownwardPacket::Data(ConnectionAttached::new(connection.clone(), Box::new([112u8; PACKET_DATA_SIZE])).await)).await.expect("Cannot send data");
+            assert!(matches!(receiver.recv().await, Some(DownwardPacket::Data(_))));
+            sender.send(DownwardPacket::FIN(connection)).await.expect("Cannot send FIN");
+            graph.signal(Signal::SIGTERM);
+            handle.join().expect("Cannot join thread");
+        });
     }
 }
