@@ -1,3 +1,17 @@
+## v1.2.0
+
+Adopted BSD3 license. New releases will be licensed under the new license.
+
+All older versions are dual-relicensed under BSD3. Note that this is a one-time licensing and does not necessarily mean future licensing changes will also back-license on old releases. 
+
+Added periodical websocket PING PONG heartbeats and timeouts. This is does not change existing interface and both behaviour are compliant.
+
+Added `NullNode`, a node that does nothing.
+
+Changed `PythonNode` callback to accept native interfaces than tuples.
+
+Fixed loading python `cryptography` certificates raises import errors.
+
 ## v1.1.1
 
 Added the system routing table functionality back.

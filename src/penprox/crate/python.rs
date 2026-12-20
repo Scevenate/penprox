@@ -2,7 +2,7 @@ use crate::sdk::*;
 use std::{pin::Pin, sync::OnceLock};
 use async_trait::async_trait;
 use futures::future::select_all;
-use pyo3::{FromPyObject, exceptions::{PyRuntimeError, PyValueError}, prelude::*, pyclass, pymethods, types::PyTuple};
+use pyo3::{FromPyObject, exceptions::{PyRuntimeError, PyValueError}, prelude::*, pyclass, pymethods};
 use pyo3_async_runtimes::TaskLocals;
 use tokio::{sync::{mpsc::{Receiver, channel}, oneshot}};
 
@@ -127,11 +127,10 @@ enum PythonCallbackReturnCode {
 }
 
 #[pyclass]
-#[derive(Debug)]
 pub struct PythonNode {
-    // Cached for callback use
-    pub upstreams: Py<PyTuple>,
-    pub downstreams: Py<PyTuple>,
+    // This is passed per packet, so using python-side storage is more efficient
+    pub upstreams: Py<PyAny>,
+    pub downstreams: Py<PyAny>,
     pub signal_receiver: Receiver<Signal>,
     pub callback: Py<PyAny>,
     pub locals: Option<TaskLocals>
@@ -169,24 +168,12 @@ impl PythonNode {
         d.resize_with(downstreams, NodeDownstreamEndToken::new);
         let (signal_sender, signal_receiver) = channel(SIGNAL_BUFFER_SIZE);
         let py = callback.py();
-        let upstream_list = PyTuple::new(py, u.clone())
-            .map_err(|error| {
-                tracing::error!("Cannot create upstream list: {error}");
-                "Cannot create upstream list"
-            })?
-            .unbind();
-        let downstream_list = PyTuple::new(py, d.clone())
-            .map_err(|error| {
-                tracing::error!("Cannot create downstream list: {error}");
-                "Cannot create downstream list"
-            })?
-            .unbind();
         let u = NodeUpstreamInterface::new(u);
         let d = NodeDownstreamInterface::new(d);
         Ok(NodeToken::new(
             Box::new(Self {
-                upstreams: upstream_list,
-                downstreams: downstream_list,
+                upstreams: u.clone().into_pyobject(py).or(Err("Cannot spawn node interfaces on the python heap"))?.into(),
+                downstreams: d.clone().into_pyobject(py).or(Err("Cannot spawn node interfaces on the python heap"))?.into(),
                 signal_receiver,
                 callback: callback.unbind(),
                 locals
@@ -211,24 +198,23 @@ impl PythonNode {
 impl Node for PythonNode {
     #[tracing::instrument(name="PythonNode::run", skip_all)]
     async fn run(&mut self) -> Result<Option<Signal>, GraphError> {
-        let (upstream_ends, downstream_ends) = Python::attach(|py| -> PyResult<(
-            Vec<NodeUpstreamEndToken>,
-            Vec<NodeDownstreamEndToken>
-        )> {
-            Ok((
-                self.upstreams.bind(py).extract()?,
-                self.downstreams.bind(py).extract()?
-            ))
-        }).map_err(|error| {
+        let (node_upstreams, node_downstreams) = Python::attach(
+            |py| -> PyResult<(NodeUpstreamInterface, NodeDownstreamInterface)> {
+                Ok((
+                    self.upstreams.bind(py).extract()?,
+                    self.downstreams.bind(py).extract()?
+                ))
+            }
+        ).map_err(|error| {
             tracing::error!("Cannot read python node ends: {error}");
             GraphError::NodeError
         })?;
-        let mut upstreams = Vec::with_capacity(upstream_ends.len());
-        for upstream in &upstream_ends {
+        let mut upstreams = Vec::with_capacity(node_upstreams.len());
+        for upstream in node_upstreams.get_all() {
             upstreams.push(upstream.receiver().map_err(GraphError::from)?);
         }
-        let mut downstreams = Vec::with_capacity(downstream_ends.len());
-        for downstream in &downstream_ends {
+        let mut downstreams = Vec::with_capacity(node_downstreams.len());
+        for downstream in node_downstreams.get_all() {
             downstreams.push(downstream.receiver().map_err(GraphError::from)?);
         }
         loop {

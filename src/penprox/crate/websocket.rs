@@ -1,5 +1,5 @@
 use crate::sdk::*;
-use std::{collections::HashMap, net::IpAddr, sync::Arc};
+use std::{collections::HashMap, net::IpAddr, sync::Arc, time::Duration};
 use async_trait::async_trait;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use percent_encoding::{AsciiSet, CONTROLS, utf8_percent_encode};
@@ -14,6 +14,9 @@ const WEBSOCKET_FRAME_LIMIT: usize = 1024 * 1024;
 
 /// Worst-case frame overhead: 2 (base header) + 8 (64-bit extended length) + 4 (mask key).
 const WEBSOCKET_FRAME_OVERHEAD: usize = 14;
+
+const WEBSOCKET_PING_INTERVAL: Duration = std::time::Duration::from_secs(100);
+const WEBSOCKET_PING_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// Largest clear payload whose encoded frame still fits `PACKET_DATA_SIZE`.
 const WEBSOCKET_MAX_DATA: usize = PACKET_DATA_SIZE - WEBSOCKET_FRAME_OVERHEAD;
@@ -216,7 +219,7 @@ fn build_upgrade(path: &Option<Arc<str>>, host: &Host, port: u16, key: &str) -> 
 }
 
 /// Encode a single WebSocket frame.
-fn encode_frame(opcode: u8, fin: bool, payload: &[u8], mask: bool) -> Box<[u8]> {
+fn build_frame(opcode: u8, fin: bool, payload: &[u8], mask: bool) -> Box<[u8]> {
     let mut frame = Vec::with_capacity(payload.len() + 14);
     frame.push((if fin { 0x80 } else { 0x00 }) | opcode);
     let mask_bit = if mask { 0x80 } else { 0x00 };
@@ -276,7 +279,7 @@ impl WebSocketStream {
         self.buffer.extend_from_slice(data);
     }
 
-    /// Poll parse iter read frame
+    /// Poll iter next parse_frame
     fn next_frame(&mut self) -> WsFrame {
         let buffer = &self.buffer;
         if buffer.len() < 2 {
@@ -370,13 +373,17 @@ async fn websocket_pump<D: Direction>(
     stream: &mut WebSocketStream,
     connection: &ConnectionToken,
     transport_sender: &Sender<D::BackwardPacket>,
-    session_sender: &Sender<D::ForwardPacket>
+    session_sender: &Sender<D::ForwardPacket>,
+    ponged: &mut bool
 ) -> Result<Pump, Option<Signal>> {
     loop {
         match stream.next_frame() {
             WsFrame::Incomplete => return Ok(Pump::Ok),
             WsFrame::Invalid => return Ok(Pump::Err),
-            WsFrame::Pong => continue,
+            WsFrame::Pong => {
+                *ponged = true;
+                continue
+            },
             WsFrame::Close => return Ok(Pump::EOF),
             WsFrame::Data(payload) => {
                 // A decoded frame may be far larger than one session packet.
@@ -388,7 +395,7 @@ async fn websocket_pump<D: Direction>(
                 }
             },
             WsFrame::Ping(payload) => {
-                let frame = encode_frame(WEBSOCKET_OPCODE_PONG, true, &payload, stream.outbound_masked);
+                let frame = build_frame(WEBSOCKET_OPCODE_PONG, true, &payload, stream.outbound_masked);
                 if transport_sender.send(D::BackwardPacket::new_data(connection.clone(), frame).await).await.is_err() {
                     return Err(Some(Signal::SIGTERM));
                 }
@@ -593,24 +600,38 @@ async fn websocket_handler<D: Direction>(
     // Not necessary for ws but okay to add...
     for data in queue {
         for chunk in data.chunks(WEBSOCKET_MAX_DATA) {
-            let frame = encode_frame(WEBSOCKET_OPCODE_BINARY, true, chunk, stream.outbound_masked);
+            let frame = build_frame(WEBSOCKET_OPCODE_BINARY, true, chunk, stream.outbound_masked);
             if transport_sender.send(D::BackwardPacket::new_data(connection.clone(), frame).await).await.is_err() {
                 return (connection, Some(Signal::SIGTERM));
             }
         }
     }
+    let mut ponged = false;
+    let mut pong_before = None;
     loop {
-        match websocket_pump::<D>(&mut stream, &connection, &transport_sender, &session_sender).await {
+        let result;
+        if let Some(timeout) = pong_before && timeout <= std::time::Instant::now() {
+            ponged = false;
+            result = websocket_pump::<D>(&mut stream, &connection, &transport_sender, &session_sender, &mut ponged).await;
+            if !ponged {
+                tracing::debug!("Websocket connection timeout");
+                // No close notify
+                return (connection.clone(), websocket_close::<D>(connection, &transport_sender, &session_sender, true).await);
+            }
+        } else {
+            result = websocket_pump::<D>(&mut stream, &connection, &transport_sender, &session_sender, &mut ponged).await;
+        }
+        match result {
             Ok(Pump::Ok) => {}
             Ok(Pump::EOF) => {
                 tracing::debug!("WebSocket connection closed by peer");
-                let close = encode_frame(WEBSOCKET_OPCODE_CLOSE, true, &[], stream.outbound_masked);
+                let close = build_frame(WEBSOCKET_OPCODE_CLOSE, true, &[], stream.outbound_masked);
                 let _ = transport_sender.send(D::BackwardPacket::new_data(connection.clone(), close).await).await;
                 return (connection.clone(), websocket_close::<D>(connection, &transport_sender, &session_sender, true).await);
             },
             Ok(Pump::Err) => {
                 tracing::debug!("WebSocket protocol violation");
-                let close = encode_frame(WEBSOCKET_OPCODE_CLOSE, true, &WEBSOCKET_CLOSE_PROTOCOL_ERROR, stream.outbound_masked);
+                let close = build_frame(WEBSOCKET_OPCODE_CLOSE, true, &WEBSOCKET_CLOSE_PROTOCOL_ERROR, stream.outbound_masked);
                 let _ = transport_sender.send(D::BackwardPacket::new_data(connection.clone(), close).await).await;
                 return (connection.clone(), websocket_close::<D>(connection, &transport_sender, &session_sender, true).await);
             },
@@ -624,7 +645,7 @@ async fn websocket_handler<D: Direction>(
                     match detached {
                         DetachedPacket::Data(attached) => stream.push(&attached.data),
                         DetachedPacket::FIN(_) => {
-                            let close = encode_frame(WEBSOCKET_OPCODE_CLOSE, true, &[], stream.outbound_masked);
+                            let close = build_frame(WEBSOCKET_OPCODE_CLOSE, true, &[], stream.outbound_masked);
                             let _ = transport_sender.send(D::BackwardPacket::new_data(connection.clone(), close).await).await;
                             return (connection.clone(), websocket_close::<D>(connection, &transport_sender, &session_sender, true).await);
                         },
@@ -645,14 +666,14 @@ async fn websocket_handler<D: Direction>(
                     match detached {
                         DetachedPacket::Data(attached) => {
                             for chunk in attached.data.chunks(WEBSOCKET_MAX_DATA) {
-                                let frame = encode_frame(WEBSOCKET_OPCODE_BINARY, true, chunk, stream.outbound_masked);
+                                let frame = build_frame(WEBSOCKET_OPCODE_BINARY, true, chunk, stream.outbound_masked);
                                 if transport_sender.send(D::BackwardPacket::new_data(connection.clone(), frame).await).await.is_err() {
                                     return (connection, Some(Signal::SIGTERM));
                                 }
                             }
                         },
                         DetachedPacket::FIN(_) => {
-                            let close = encode_frame(WEBSOCKET_OPCODE_CLOSE, true, &[], stream.outbound_masked);
+                            let close = build_frame(WEBSOCKET_OPCODE_CLOSE, true, &[], stream.outbound_masked);
                             let _ = transport_sender.send(D::BackwardPacket::new_data(connection.clone(), close).await).await;
                             return (connection.clone(), websocket_close::<D>(connection, &transport_sender, &session_sender, true).await);
                         },
@@ -666,6 +687,17 @@ async fn websocket_handler<D: Direction>(
                     }
                 },
                 None => return (connection.clone(), websocket_close::<D>(connection, &transport_sender, &session_sender, true).await)
+            },
+            _ = tokio::time::sleep(WEBSOCKET_PING_INTERVAL) => {
+                if transport_sender.send(D::BackwardPacket::new_data(connection.clone(), build_frame(
+                    WEBSOCKET_OPCODE_PING,
+                    true,
+                    &[],
+                    stream.outbound_masked
+                )).await).await.is_err() {
+                    return (connection, Some(Signal::SIGTERM));
+                };
+                pong_before = Some(std::time::Instant::now() + WEBSOCKET_PING_TIMEOUT);
             }
         }
     }

@@ -1,10 +1,10 @@
 [package]
 name = "penprox"
-version = "1.1.1"
+version = "1.2.0"
 edition = "2024"
-license = "Unlicense"
+license = "BSD-3-Clause"
 readme = "README.md"
-description = "Declarative & dynamic python networking library"
+description = "Network application scripting library"
 repository = "https://github.com/Scevenate/penprox"
 keywords = ["proxy", "python", "network"]
 categories = ["asynchronous", "network-programming"]

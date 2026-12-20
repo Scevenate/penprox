@@ -45,7 +45,7 @@ fn extract_certificate(object: &Bound<'_, PyAny>) -> PyResult<CertificateDer<'st
     if !object.is_instance(&certificate)? {
         return Err(PyValueError::new_err("Expected a cryptography.x509.Certificate"));
     }
-    let der_encoding = py.import("cryptography.hazmat.primitives.serialization")?.getattr("DER")?;
+    let der_encoding = py.import("cryptography.hazmat.primitives.serialization")?.getattr("Encoding")?.getattr("DER")?;
     let der = object.call_method1("public_bytes", (der_encoding,))?.extract::<Vec<u8>>()?;
     Ok(CertificateDer::from(der))
 }

@@ -1255,7 +1255,7 @@ impl std::error::Error for TokenAccessError {}
 impl From<TokenAccessError> for PyErr {
     fn from(error: TokenAccessError) -> Self {
         match error {
-            TokenAccessError::Empty => PyValueError::new_err("This object is already consumed"),
+            TokenAccessError::Empty => PyValueError::new_err("This object is empty or already consumed"),
             TokenAccessError::Occupied => PyRuntimeError::new_err("This object is being used by another thread")
         }
     }
@@ -1555,6 +1555,8 @@ impl NodeUpstreamInterface {
         guard.len()
     }
     /// This is always `Some` unless index out of bounds
+    /// 
+    /// Because this object is always shared with python, you cannot get a reference of it.
     pub fn get(&self, index: usize) -> Option<NodeUpstreamEndToken> {
         let guard = self.0.lock().expect("Interface is poisoned");
         guard.get(index).cloned()
@@ -1562,6 +1564,8 @@ impl NodeUpstreamInterface {
     /// Clone inside.
     /// 
     /// This is usually fine to use for immutable `NodeUpstreamInterface`.
+    /// 
+    /// Because this object is always shared with python, you cannot get a reference of it.
     pub fn get_all(&self) -> Vec<NodeUpstreamEndToken> {
         let guard = self.0.lock().expect("Interface is poisoned");
         guard.clone()
@@ -1665,13 +1669,13 @@ impl NodeDownstreamInterface {
 /// Any or pyclass class methods can be used to escape this interface,
 /// if necessary.
 #[async_trait]
-pub trait Node: Any + Send + std::fmt::Debug {
+pub trait Node: Any + Send {
     async fn run(&mut self) -> Result<Option<Signal>, GraphError>;
 }
 
 /// General representation of a node.
 #[pyclass(from_py_object, name="Node")]
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct NodeToken {
     node: Arc<MutexTokio<Box<dyn Node>>>,
     signal_sender: Sender<Signal>,
@@ -1784,7 +1788,6 @@ impl NodeToken {
 /// 1. It changes the behaviour of merge;
 /// 2. It has interfaces of variable length.
 #[pyclass]
-#[derive(Debug)]
 pub struct GraphNode {
     pub nodes: Vec<NodeToken>,
     pub signal_receiver: Receiver<Signal>
@@ -1899,6 +1902,57 @@ impl GraphNode {
             upstreams,
             downstreams
         }
+    }
+} 
+
+/// A node that participates the graph but does nothing (runtime immediately quits).
+/// 
+/// This node does not listen to edge packets at runtime, allowing the user to
+/// intercept traffic rather conveniently.
+#[pyclass]
+pub struct NullNode {
+    signal_receiver: Receiver<Signal>,
+    upstreams: NodeUpstreamInterface,
+    downstreams: NodeDownstreamInterface
+}
+
+#[pymethods]
+impl NullNode {
+    #[new]
+    #[allow(clippy::new_ret_no_self)]
+    pub fn new(upstreams: usize, downstreams: usize) -> NodeToken {
+        let (signal_sender, signal_receiver) = channel(SIGNAL_BUFFER_SIZE);
+        let upstreams = NodeUpstreamInterface::new(vec![NodeUpstreamEndToken::new(); upstreams]);
+        let downstreams = NodeDownstreamInterface::new(vec![NodeDownstreamEndToken::new(); downstreams]);
+        NodeToken::new(
+            Box::from(NullNode {
+                signal_receiver,
+                upstreams: upstreams.clone(),
+                downstreams: downstreams.clone()
+            }),
+            signal_sender,
+            upstreams,
+            downstreams 
+        )
+    }
+}
+
+#[async_trait]
+impl Node for NullNode {
+    #[tracing::instrument(name="NullNode::run", skip_all)]
+    async fn run(&mut self) -> Result<Option<Signal>, GraphError> {
+        self.signal_receiver.clear();
+        for upstream in self.upstreams.get_all() {
+            if !upstream.connected() {
+                return Err(GraphError::Disconnected)
+            }
+        };
+        for downstream in self.downstreams.get_all() {
+            if !downstream.connected() {
+                return Err(GraphError::Disconnected)
+            }
+        }
+        Ok(None)
     }
 }
 

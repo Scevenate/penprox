@@ -1,13 +1,13 @@
 [project]
 name = "penprox"
-version = "1.1.1"
+version = "1.2.0"
 authors = [
     { name = "Scevenate", email = "scevenate@gmail.com" }
 ]
-description = "Declarative & dynamic python networking library"
+description = "Network application scripting library"
 readme = "README.md"
 requires-python = ">=3.12"
-license = "Unlicense"
+license = "BSD-3-Clause"
 classifiers = [
     "Environment :: Console",
     "Programming Language :: Rust",
@@ -29,7 +29,11 @@ build-backend = "setuptools.build_meta"
 dev = [
     "penprox",
     "pytest>=9.2.0",
+    "pytest-asyncio>=1.5.0",
 ]
+
+[tool.pytest.ini_options]
+asyncio_default_fixture_loop_scope = "function"
 
 [tool.setuptools]
 include-package-data = false

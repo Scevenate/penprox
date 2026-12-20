@@ -27,7 +27,8 @@ mod penprox {
         NodeUpstreamInterface,
         NodeDownstreamInterface,
         NodeToken,
-        GraphNode
+        GraphNode,
+        NullNode
     };
     #[pymodule_export]
     use super::socket::{socket_node};

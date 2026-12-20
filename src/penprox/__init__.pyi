@@ -1,3 +1,9 @@
+"""
+Network application scripting library
+
+[Github](https://github.com/Scevenate/penprox)
+"""
+
 from collections.abc import Awaitable, Callable, Iterable
 from enum import Enum, auto
 from ipaddress import IPv4Address, IPv6Address
@@ -256,6 +262,13 @@ def GraphNode() -> Node:
     of this node is a flattened list of ends of its nodes (thus mutable).
     """
 
+def NullNode(upstreams: int, downstreams: int) -> Node:
+    """
+    A node that participates the graph but simply quits at runtime.
+
+    This node allows the user to intercept traffic in script-style. 
+    """
+
 def SocketNode(
         mode: 
             Literal["V4", "V6", "V4V6", "V6V4"] | 
@@ -295,7 +308,7 @@ def TUNNode(
     """
 
 type PythonNodeCallback = Callable[
-    [Signal | Packet, int, tuple[NodeUpstreamEnd, ...], tuple[NodeDownstreamEnd, ...]],
+    [Signal | Packet, int, NodeUpstreamInterface, NodeDownstreamInterface],
     bool | Signal | Awaitable[bool | Signal]
 ]
 
