@@ -1,6 +1,5 @@
 import sys
 from pathlib import Path
-from threading import Thread
 from typing import cast
 
 import pytest
@@ -9,6 +8,8 @@ from cryptography.hazmat.primitives.serialization import load_pem_private_key
 from cryptography.x509 import load_pem_x509_certificate
 
 from penprox import *
+
+from .lib import Chain
 
 set_logger(sys.stderr, LogLevel.DEBUG)
 
@@ -29,46 +30,33 @@ with open(Path(__file__).parent / "pki" / "client.pem", "rb") as f:
 
 @pytest.mark.asyncio
 async def test_tlsca():
-    sender = NullNode(0, 1)
-    client = TLSNode(False, (client_crt, cast(EllipticCurvePrivateKey, client_pem)), ca_crt, static_server_san="device.test.example.com")
-    server = TLSNode(True, (server_crt, cast(EllipticCurvePrivateKey, server_pem)), ca_crt)
-    receiver = NullNode(1, 0)
-    graph = sender >> client >> server >> receiver
-    sender = sender.downstreams[0]
-    receiver = receiver.upstreams[0]
-    thread = Thread(target=graph.spawn)
+    chain = Chain(
+        TLSNode(False, (client_crt, cast(EllipticCurvePrivateKey, client_pem)), ca_crt, static_server_san="device.test.example.com"),
+        TLSNode(True, (server_crt, cast(EllipticCurvePrivateKey, server_pem)), ca_crt)
+    )
+    chain.start()
     connection = Connection("irrelevant.gov", "TCP", 53)
-    packet_syn = Packet(connection, "SYN")
-    packet_data = Packet(connection, b"123123123")
-    packet_syn.type = "Downward"
-    packet_data.type = "Downward"
-    thread.start()
-    sender.put_nowait(packet_syn)
-    sender.put_nowait(packet_data)
-    obj1 = await receiver.get()
-    obj2 = await receiver.get()
+    chain.put_source(connection, "SYN")
+    chain.put_source(connection, b"123123123")
+    obj1 = await chain.get_sink()
+    obj2 = await chain.get_sink()
     try:
         assert obj1.payload == "SYN"
         assert obj2.payload == b"123123123"
     finally:
-        graph.signal("SIGTERM")
+        chain.stop()
 
 @pytest.mark.asyncio
 async def test_tlsca_wrong_san():
-    sender = NullNode(0, 1)
-    client = TLSNode(False, (client_crt, cast(EllipticCurvePrivateKey, client_pem)), ca_crt, static_server_san="test.example.com") # <- wrong SAN
-    server = TLSNode(True, (server_crt, cast(EllipticCurvePrivateKey, server_pem)), ca_crt)
-    receiver = NullNode(1, 0)
-    graph = sender >> client >> server >> receiver
-    end = sender.downstreams[0]
-    thread = Thread(target=graph.spawn)
+    chain = Chain(
+        TLSNode(False, (client_crt, cast(EllipticCurvePrivateKey, client_pem)), ca_crt, static_server_san="test.example.com"),
+        TLSNode(True, (server_crt, cast(EllipticCurvePrivateKey, server_pem)), ca_crt)
+    )
+    chain.start()
     connection = Connection("irrelevant.gov", "TCP", 53)
-    packet_syn = Packet(connection, "SYN")
-    packet_syn.type = "Downward"
-    thread.start()
-    end.put_nowait(packet_syn)
-    obj = await end.get()
+    chain.put_source(connection, "SYN")
+    obj = await chain.get_source()
     try:
         assert obj.payload == "FIN"
     finally:
-        graph.signal("SIGTERM")
+        chain.stop()

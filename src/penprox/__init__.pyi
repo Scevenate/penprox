@@ -266,7 +266,7 @@ def NullNode(upstreams: int, downstreams: int) -> Node:
     """
     A node that participates the graph but simply quits at runtime.
 
-    This node allows the user to intercept traffic in script-style. 
+    This node exposes its ends, and allows the user to intercept traffic in scripting style. 
     """
 
 def SocketNode(
