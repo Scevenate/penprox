@@ -606,20 +606,18 @@ async fn websocket_handler<D: Direction>(
             }
         }
     }
-    let mut ponged = false;
-    let mut pong_before = None;
+    // ping timer
+    let mut ping = tokio::time::interval(WEBSOCKET_PING_INTERVAL);
+    ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    ping.tick().await;
+    // pong timer
+    let mut pong = None;
     loop {
-        let result;
-        if let Some(timeout) = pong_before && timeout <= std::time::Instant::now() {
-            ponged = false;
-            result = websocket_pump::<D>(&mut stream, &connection, &transport_sender, &session_sender, &mut ponged).await;
-            if !ponged {
-                tracing::debug!("Websocket connection timeout");
-                // No close notify
-                return (connection.clone(), websocket_close::<D>(connection, &transport_sender, &session_sender, true).await);
-            }
-        } else {
-            result = websocket_pump::<D>(&mut stream, &connection, &transport_sender, &session_sender, &mut ponged).await;
+        // output parameter for if pump received a pong
+        let mut ponged = false;
+        let result = websocket_pump::<D>(&mut stream, &connection, &transport_sender, &session_sender, &mut ponged).await;
+        if ponged {
+            pong = None;
         }
         match result {
             Ok(Pump::Ok) => {}
@@ -688,7 +686,7 @@ async fn websocket_handler<D: Direction>(
                 },
                 None => return (connection.clone(), websocket_close::<D>(connection, &transport_sender, &session_sender, true).await)
             },
-            _ = tokio::time::sleep(WEBSOCKET_PING_INTERVAL) => {
+            _ = ping.tick() => {
                 if transport_sender.send(D::BackwardPacket::new_data(connection.clone(), build_frame(
                     WEBSOCKET_OPCODE_PING,
                     true,
@@ -697,7 +695,17 @@ async fn websocket_handler<D: Direction>(
                 )).await).await.is_err() {
                     return (connection, Some(Signal::SIGTERM));
                 };
-                pong_before = Some(std::time::Instant::now() + WEBSOCKET_PING_TIMEOUT);
+                pong = Some(tokio::time::Instant::now() + WEBSOCKET_PING_TIMEOUT);
+            },
+            _ = async {
+                match pong {
+                    Some(pong) => tokio::time::sleep_until(pong).await,
+                    None => std::future::pending().await
+                }
+            }, if pong.is_some() => {
+                tracing::debug!("WebSocket pong timeout");
+                // No close notify to disconnected peer
+                return (connection.clone(), websocket_close::<D>(connection, &transport_sender, &session_sender, true).await);
             }
         }
     }

@@ -178,7 +178,12 @@ impl Node for SocketNode {
                     },
                     None => return Err(GraphError::Disconnected)
                 },
-                accepted_v4 = socket_v4.as_ref().expect("Unwrapping None which is Some").recv_from(&mut buffer_v4), if socket_v4.is_some() => {
+                accepted_v4 = async {
+                    match socket_v4.as_ref() {
+                        Some(socket_v4) => socket_v4.recv_from(&mut buffer_v4).await,
+                        None => std::future::pending().await
+                    }
+                }, if socket_v4.is_some() => {
                     let (count, peer) = match accepted_v4 {
                         Ok(result) => result,
                         Err(error) => {
@@ -198,7 +203,12 @@ impl Node for SocketNode {
                         sender.send(UpwardPacket::Data(upward)).await?;
                     }
                 },
-                accepted_v6 = socket_v6.as_ref().expect("Unwrapping None which is Some").recv_from(&mut buffer_v6), if socket_v6.is_some() => {
+                accepted_v6 = async {
+                    match socket_v6.as_ref() {
+                        Some(socket_v6) => socket_v6.recv_from(&mut buffer_v6).await,
+                        None => std::future::pending().await
+                    }
+                }, if socket_v6.is_some() => {
                     let (count, peer) = match accepted_v6 {
                         Ok(result) => result,
                         Err(error) => {
