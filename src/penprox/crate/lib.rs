@@ -4,7 +4,7 @@ pub mod dns;
 pub mod python;
 pub mod tls;
 pub mod socket;
-pub mod util;
+pub mod log;
 pub mod tun;
 pub mod router;
 pub mod http;
@@ -18,8 +18,6 @@ mod penprox {
 
     #[pymodule_export]
     use super::sdk::{
-        LogLevel,
-        set_logger,
         ConnectionToken,
         PyPacketToken,
         NodeUpstreamEndToken,
@@ -30,6 +28,8 @@ mod penprox {
         GraphNode,
         NullNode
     };
+    #[pymodule_export]
+    use super::log::{LogLevel, set_logger, debug, info, warn, error};
     #[pymodule_export]
     use super::socket::{socket_node};
     #[pymodule_export]

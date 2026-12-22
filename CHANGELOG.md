@@ -1,3 +1,7 @@
+## v1.2.1
+
+Exposed tracing logger to python.
+
 ## v1.2.0
 
 Adopted BSD3 license. New releases will be licensed under the new license.

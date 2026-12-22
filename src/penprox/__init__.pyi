@@ -36,6 +36,23 @@ def set_logger(
     Can only be set once per process.
     """
 
+def debug(message: str) -> None:
+    """
+    Log a `DEBUG` level message to the penprox logger.
+    """
+def info(message: str) -> None:
+    """
+    Log an `INFO` level message to the penprox logger.
+    """
+def warn(message: str) -> None:
+    """
+    Log a `WARN` level message to the penprox logger.
+    """
+def error(message: str) -> None:
+    """
+    Log an `ERROR` level message to the penprox logger.
+    """
+
 type Host = str | IPv4Address | IPv6Address
 
 type Transport = Literal["TCP", "UDP"]
@@ -474,8 +491,7 @@ def RouterNode(
     more efficient.
 
     If you supply a `RoutingTable`, you may keep the reference and change routes
-    at runtime. Changing routing policy will only affect connections arrived after
-    the change.
+    at runtime. **This requires lock acquisition at runtime for every routing query**.
 
     Each route is a `(address, prefix, index)` tuple, from CIDR to downstream index.
     """
