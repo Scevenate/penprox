@@ -1,4 +1,5 @@
 use crate::sdk::*;
+use crate::asyncrt::tokio_runtime;
 use crate::socket::{TCP_TIMEOUT, UDP_TIMEOUT};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::{collections::HashMap, net::SocketAddr, sync::Arc};
@@ -373,7 +374,7 @@ async fn tun_tcp_handler(
     let (mut reader, mut writer) = tokio::io::split(stream);
     let writer_sender = sender.clone();
     let writer_connection = connection.clone();
-    let mut writer_task = AbortOnDropHandle::new(tokio::spawn(async move {
+    let mut writer_task = AbortOnDropHandle::new(tokio_runtime().spawn(async move {
         let mut receiver = dispatch;
         while let Some(packet) = receiver.recv().await {
             match packet {

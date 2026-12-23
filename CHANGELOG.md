@@ -1,5 +1,10 @@
 ## v1.2.1
 
+Rewrote async runtime handling:
+- Fixed asyncio runtime cannot run reactor-basedd tokio futures.
+- Optimized `PythonNode` async handling and removed `pyo3-async-runtimes` dependency.
+- Now graphs share a global tokio runtime.
+
 Exposed tracing logger to python.
 
 ## v1.2.0

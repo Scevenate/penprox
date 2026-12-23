@@ -964,11 +964,9 @@ mod tests {
         let graph = GraphNode::new(vec![websocket_client, websocket_server]);
         let rt_graph = graph.clone();
         let handle = std::thread::spawn(move || {
-            let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("Cannot build tokio runtime");
-            rt.block_on(rt_graph.run()).expect("Cannot run graph").expect("Graph died");
+            crate::asyncrt::tokio_runtime().block_on(rt_graph.run()).expect("Cannot run graph").expect("Graph died");
         });
-        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("Cannot build tokio runtime");
-        rt.block_on(async move {
+        crate::asyncrt::tokio_runtime().block_on(async move {
             let connection = ConnectionToken::new(Host::Domain("Beep Boop".to_string()), Transport::TCP, 53);
             let sender = source.sender().expect("Cannot get sender");
             let mut receiver = destination.receiver().expect("Cannot get receiver");

@@ -2,6 +2,7 @@ use std::{any::Any, collections::HashMap, hash::{Hash, Hasher}, net::{IpAddr, To
 use async_trait::async_trait;
 use pyo3::{Borrowed, FromPyObject, IntoPyObject, PyErr, PyResult, exceptions::{PyBufferError, PyEOFError, PyIndexError, PyRuntimeError, PyValueError}, prelude::*, pyclass, pymethods, types::{PyBytes, PyList, PyString}};
 use tokio::{sync::{Mutex as MutexTokio, OwnedMutexGuard, Semaphore, mpsc::{Receiver, Sender, channel, error::{SendError, TrySendError}}}, task::{AbortHandle, JoinHandle, JoinSet}};
+use crate::asyncrt::tokio_runtime;
 
 pub const PACKET_BUFFER_SIZE: usize = 64;
 pub const SIGNAL_BUFFER_SIZE: usize = 8;
@@ -1689,14 +1690,9 @@ impl NodeToken {
     pub fn downstreams(&self) -> NodeDownstreamInterface {
         self.downstreams.clone()
     }
-    /// Hand over thread, spawn tokio runtime and run blocked.
+    /// Hand over thread and run blocked on the shared tokio runtime.
     fn spawn(&self, py: Python<'_>) -> PyResult<Option<Signal>> {
-        let rt = tokio::runtime::Runtime::new().expect("Cannot spawn tokio runtime");
-        py.detach(|| {
-            let result = rt.block_on(self.run());
-            drop(rt); // So stuff in the runtime can use the GIL in Drop
-            result
-        })
+        py.detach(|| tokio_runtime().block_on(self.run()))
         .map_err(PyErr::from)?
         .map_err(PyErr::from)
     }

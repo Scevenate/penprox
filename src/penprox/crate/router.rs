@@ -4,6 +4,7 @@ use futures::future::join_all;
 use pyo3::{Borrowed, FromPyObject, IntoPyObject, exceptions::{PyOSError, PyRuntimeError, PyValueError}, prelude::*, pyclass, pyfunction, pymethods, types::{PyFrozenSet, PyTuple}};
 use tokio::{sync::mpsc::{Receiver, Sender, channel}, task::JoinSet};
 use crate::sdk::*;
+use crate::asyncrt::tokio_schedule;
 use crate::tun::TUNNode;
 
 /// Process-wide handle to the system routing table.
@@ -229,30 +230,43 @@ impl RoutingTableToken {
     }
     /// Announce system routes to `if_index` for all routes in the table
     pub async fn announce(&self, tun_node: &NodeToken) -> PyResult<()> {
-        let handle = routing_handle();
-        let if_index = {
-            let node: &mut dyn Any = &mut **tun_node.node()?;
-            let tun = node.downcast_mut::<TUNNode>()
-                .ok_or_else(|| PyValueError::new_err("`announce` expects a TUNNode"))?;
-            tun.interface_index().map_err(|error| {
-                PyRuntimeError::new_err(format!("Cannot resolve TUN interface: {error}"))
-            })?
-        };
-        let adds = self.0
-            .lock()
-            .expect("Routing table is poisoned")
-            .system_routes(if_index)
-            .into_iter()
-            .map(async |route| {
-                handle.add(&route).await
-            });
-        for result in join_all(adds).await {
-            if let Err(err) = result {
-                return Err(PyOSError::new_err(format!("OS Error: {:?}", err.raw_os_error())))
-            }
-        };
-        Ok(())
+        // `net_route` needs a reactor (`tokio::spawn` under the hood) but this
+        // future is polled on the asyncio thread, so run the work on the shared
+        // runtime and only await the runtime-free bridge here.
+        let table = self.0.clone();
+        let node = tun_node.clone();
+        match tokio_schedule(async move { announce_routes(table, node).await }).await {
+            Some(result) => result,
+            None => Err(PyRuntimeError::new_err("Announce task was dropped"))
+        }
     }
+}
+
+/// The reactor-bound half of `RoutingTableToken::announce`.
+async fn announce_routes(table: Arc<MutexStd<RoutingTable>>, tun_node: NodeToken) -> PyResult<()> {
+    let handle = routing_handle();
+    let if_index = {
+        let node: &mut dyn Any = &mut **tun_node.node()?;
+        let tun = node.downcast_mut::<TUNNode>()
+            .ok_or_else(|| PyValueError::new_err("`announce` expects a TUNNode"))?;
+        tun.interface_index().map_err(|error| {
+            PyRuntimeError::new_err(format!("Cannot resolve TUN interface: {error}"))
+        })?
+    };
+    let adds = table
+        .lock()
+        .expect("Routing table is poisoned")
+        .system_routes(if_index)
+        .into_iter()
+        .map(async |route| {
+            handle.add(&route).await
+        });
+    for result in join_all(adds).await {
+        if let Err(err) = result {
+            return Err(PyOSError::new_err(format!("OS Error: {:?}", err.raw_os_error())))
+        }
+    };
+    Ok(())
 }
 
 /// Routing table, either static or volatile.

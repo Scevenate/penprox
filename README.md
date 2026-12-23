@@ -11,7 +11,7 @@ Penprox is a library for scripting network applications. It does three things:
 
 One of the simplest hello-world examples of what penprox can do is a proxy adapter. Suppose we want to build an adapter from SOCKS5 to HTTP.
 
-This adapter can be built with one line. More specifically, the following script listens to port 1080 and traslates incoming SOCKS5 traffic to HTTP connect requests to `proxy.example.com`:
+This adapter can be built with **one line**. More specifically, the following script listens to port 1080 and traslates incoming SOCKS5 traffic to HTTP connect requests to `proxy.example.com`:
 
 ```python
 from ipaddress import IPv4Address
@@ -172,3 +172,80 @@ graph = (
 
 graph.spawn()
 ```
+
+## Example: TUN-based proxy routing over merchant websockets
+
+Alice works at Bob's pizza. Bob's pizza has an internal recipe FTP server at `10.60.0.8/16`. Alice wants to access the FTP server from outside the network, but Bob haven't added a VPN yet.
+
+Luckily, our friend Charlie, being very kind, is willing host a HTTP service for us. Alice will use her old laptop at `10.60.0.22/16` to run the service, listening on `http://127.0.0.1:8080`, and `charlied` will forward it to the public endpoint `https://alice.charlie.example.com`.
+
+Alice wants to access the FTP server from outside Bob's pizza over `alice.charlie.example.com`. Alice will use a proxy-over-wss construction to stream proxied data over the HTTPS endpoint. Because Alice's FTP client doesn't support SOCKS5 or whatever proxying, this proxy must be transparent, meaning we'll register a TUN device as if Alice is in the network. Also, the endpoint is publicly available, and she doesn't want Charlie to MITM all her traffic, so we'll use a inner mTLS layer to secure it.
+
+In other words, we will build Proxy-over-mTLS-over-websocket server, wrapping an an additional outmost TLS layer for connecting to Charlie's server over the public internet on the client side.
+
+If you're building this from scratch, good luck. However with penprox, this is still **one line**. Suppose the following PKI is set up:
+
+```text
++-- Alice CA (offline) --+
+|  Alice CA private key  |
++------------------------+
+
++-- Alice's old laptop --+      +-- Alice's mobile --+
+|   Alice CA root cert   |      | Alice CA root cert |
+|                        |      |                    |
+|   Device private key   |      | Device private key |
+|                        |      |                    |
+|   Device certificate   |      | Device certificate |
+|(`old.alice.example.com`|      |      (Any SAN,     |
+|      ,TLS server)      |      |     TLS client)    |
++------------------------+      +--------------------+
+```
+
+On Alice's old laptop, the proxy server graph:
+
+```python
+(
+    SocketNode(("TCP", IPv4Address("127.0.0.1"), 8080)) >>
+    WebSocketNode(is_server=True) >>
+    # These certificate / keys are types from
+    # the popular cryptography python package
+    TLSNode(
+        is_server=True,
+        identity=(old_cert, old_key),
+        trusted=ca_cert
+    ) >>
+    PPPNode() >>
+    DNSNode() >>
+    SocketNode()
+).spawn()
+```
+
+On Alice's mobile, the proxy client graph:
+
+```python
+(
+    TUNNode(
+        ipv4=(IPv4Address("10.70.255.250"), 16),
+        name="penprox0"
+    ) >>
+    # PPP (Penprox Packing Protocol) is penprox's native 
+    # multiplexing proxy protocol
+    #
+    # You may use other proxy protocols like SOCKS5,
+    # but native is more efficient
+    PPPNode(("alice.charlie.example.com", 443)) >>
+    TLSNode(
+        identity=(mobile_cert, mobile_key),
+        trusted=ca_cert,
+        static_server_san="old.alice.example.com"
+    ) >>
+    WebSocketNode() >>
+    TLSNode() >>
+    DNSNode() >>
+    SocketNode()
+).spawn()
+```
+
+With this client-server setup, Alice can access the intranet `10.60.0.0/16` from her mobile device transparently and securely. Although we claimed a random address `10.70.255.250`, this is avoidable by binding the TUN to another subnet and setting routing table rules with penprox's `RoutingTable` tools. For simplicity, this is often fine.
+
+Alice will need to remotely lookup an intranet service if it's accessed by domain, due to the resolved nature of TUN. Alternatively, Alice may still use a SOCKS5 proxy entry point and only resolve `DNSNode` on the server side, which will allow Alice to open a proxied web browser to access intranet domain services. This is also an alternative to the TUN solution.

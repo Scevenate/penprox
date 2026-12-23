@@ -9,9 +9,11 @@ readme = "README.md"
 requires-python = ">=3.12"
 license = "BSD-3-Clause"
 classifiers = [
+    "Programming Language :: Python :: 3 :: Only",
     "Environment :: Console",
     "Programming Language :: Rust",
-    "Topic :: Internet"
+    "Topic :: System :: Networking",
+    "Topic :: Internet :: Proxy Servers"
 ]
 dependencies = [
     "cryptography>=42.0.0",

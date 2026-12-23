@@ -1,4 +1,5 @@
 use crate::sdk::*;
+use crate::asyncrt::tokio_runtime;
 use std::{collections::HashMap, net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr}, time::Duration};
 use async_trait::async_trait;
 use pyo3::{exceptions::PyValueError, prelude::*};
@@ -286,7 +287,7 @@ async fn tcp_downstream_handler(
     let (mut reader, writer) = stream.into_split();
     let writer_sender = sender.clone();
     let writer_connection = connection.clone();
-    let mut writer_task = AbortOnDropHandle::new(tokio::spawn(async move {
+    let mut writer_task = AbortOnDropHandle::new(tokio_runtime().spawn(async move {
         let mut writer = writer;
         let mut receiver = dispatch;
         while let Some(packet) = receiver.recv().await {
@@ -469,7 +470,7 @@ async fn tcp_upstream_handler(
     }
     let writer_sender = sender.clone();
     let writer_connection = connection.clone();
-    let mut writer_task = AbortOnDropHandle::new(tokio::spawn(async move {
+    let mut writer_task = AbortOnDropHandle::new(tokio_runtime().spawn(async move {
         let mut writer = writer;
         let mut receiver = dispatch;
         while let Some(packet) = receiver.recv().await {
